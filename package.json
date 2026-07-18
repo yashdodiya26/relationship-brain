@@ -1,0 +1,19 @@
+{
+  "name": "relationship-brain",
+  "version": "0.1.0",
+  "description": "Centralized client relationship brain - Gmail + WhatsApp ingestion, Gemini classification, task/meeting reminders",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "auth:gmail": "node src/gmail/getToken.js",
+    "sync": "node src/services/ingest.js"
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.21.0",
+    "dotenv": "^16.4.5",
+    "googleapis": "^144.0.0",
+    "node-cron": "^3.0.3",
+    "pg": "^8.12.0"
+  }
+}
