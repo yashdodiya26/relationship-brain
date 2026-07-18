@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Relationship Brain</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <h1>Relationship Brain</h1>
+  </div>
+
+  <div class="pulse-wrap" title="Live sync signal">
+    <svg class="pulse" viewBox="0 0 220 40" preserveAspectRatio="none" aria-hidden="true">
+      <polyline class="pulse-line" points="0,20 30,20 40,6 50,34 60,20 90,20 100,10 110,30 120,20 220,20" />
+    </svg>
+    <span class="pulse-label" id="lastSync">checking sync…</span>
+  </div>
+
+  <div class="stats" id="stats">
+    <div class="stat">
+      <span class="stat-num" id="statPending">–</span>
+      <span class="stat-label">pending</span>
+    </div>
+    <div class="stat stat-danger">
+      <span class="stat-num" id="statOverdue">–</span>
+      <span class="stat-label">overdue</span>
+    </div>
+    <div class="stat stat-meeting">
+      <span class="stat-num" id="statMeetings">–</span>
+      <span class="stat-label">meetings</span>
+    </div>
+    <div class="stat">
+      <span class="stat-num" id="statClients">–</span>
+      <span class="stat-label">clients</span>
+    </div>
+  </div>
+</header>
+
+<main class="layout">
+
+  <section class="panel panel-tasks">
+    <div class="panel-head">
+      <h2>Open tasks</h2>
+      <span class="eyebrow">what the brain is nudging you about</span>
+    </div>
+    <div id="tasksList" class="list">
+      <p class="empty">Loading tasks…</p>
+    </div>
+  </section>
+
+  <aside class="side-col">
+
+    <section class="panel panel-meetings">
+      <div class="panel-head">
+        <h2>Upcoming meetings</h2>
+        <span class="eyebrow">auto-detected from messages</span>
+      </div>
+      <div id="meetingsList" class="list">
+        <p class="empty">Loading meetings…</p>
+      </div>
+    </section>
+
+    <section class="panel panel-clients">
+      <div class="panel-head">
+        <h2>Clients</h2>
+        <span class="eyebrow">most recent contact first</span>
+      </div>
+      <div id="clientsList" class="list">
+        <p class="empty">Loading clients…</p>
+      </div>
+    </section>
+
+  </aside>
+
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
