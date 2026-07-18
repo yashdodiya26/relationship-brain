@@ -54,8 +54,24 @@ npm start        # runs continuous sync (every 15 min) + daily reminder check (9
    pending tasks that are due or overdue, and logs them. Swap the `TODO` in that
    file for an actual notification (email to yourself, Telegram bot, etc.) when ready.
 
+## Dashboard (Phase 4)
+
+A small web dashboard to see pending tasks, upcoming meetings, and clients at a glance
+instead of reading console logs.
+
+```bash
+npm run dashboard
+```
+
+Then open `http://your-server-ip:4000` in your browser (make sure port 4000 is open in
+your EC2 security group's inbound rules). Set `DASHBOARD_PORT` in `.env` if 4000 is
+already taken on your server.
+
+The dashboard is read from the same Postgres tables the sync/ingest process writes to,
+so run `npm run sync` (or have `npm start` running) at least once first, or the lists
+will be empty.
+
 ## Next phases (not built yet)
 - Phase 2: richer calendar sync options (attendees, video links)
 - Phase 3: WhatsApp ingestion via Baileys, feeding the same classifier/pipeline
-- Phase 4: simple dashboard (pending tasks, upcoming meetings, per-client view)
 - Phase 5: chat interface ("what's the status of AWJ") using stored messages/tasks as context
