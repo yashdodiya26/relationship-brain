@@ -20,12 +20,10 @@ function formatDateTime(dateStr) {
   return d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true });
 }
 
-// Basic escape for text
 function escapeHtml(str) { 
   return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); 
 }
 
-// Special escape for iframe srcdoc to prevent breaking HTML rendering
 function escapeForIframe(html) {
   return String(html || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
 }
@@ -60,7 +58,7 @@ function switchTab(tabName) {
   if (activeView) activeView.classList.remove('hidden');
   if (activeNav) activeNav.classList.add('bg-white/10', 'text-white');
 
-  const titles = { overview: 'Dashboard Overview', gmail: 'Gmail Inbox', whatsapp: 'WhatsApp Chat', clients: 'Clients Directory', tasks: 'Tasks & Schedule' };
+  const titles = { overview: 'Dashboard Overview', gmail: 'Gmail Audit Log', whatsapp: 'WhatsApp Audit Log', clients: 'Clients Directory', tasks: 'Tasks & Schedule' };
   document.getElementById('page-title').textContent = titles[tabName] || 'Dashboard';
 
   if (tabName === 'overview') refreshAll();
@@ -135,7 +133,7 @@ async function loadConversations(channel) {
     const res = await fetch(`${API}/api/conversations?channel=${channel}&t=${new Date().getTime()}`);
     const convs = await res.json();
     
-    container.innerHTML = convs.length === 0 ? '<div class="p-4 text-center text-xs text-appleGray">No conversations</div>' : convs.map(conv => {
+    container.innerHTML = convs.length === 0 ? '<div class="p-4 text-center text-xs text-appleGray">No records found</div>' : convs.map(conv => {
       const isSelected = activeSender === conv.sender_email;
       const icon = channel === 'gmail' ? '<i class="fa-solid fa-envelope text-blue-400"></i>' : '<i class="fa-brands fa-whatsapp text-emerald-400"></i>';
       return `
@@ -147,7 +145,7 @@ async function loadConversations(channel) {
             <span class="text-[10px] text-appleGray">${timeAgo(conv.last_time)}</span>
           </div>
           <div class="flex items-center justify-between mt-1">
-            <span class="text-[11px] text-appleGray truncate">${conv.total_msgs || 0} messages</span>
+            <span class="text-[11px] text-appleGray truncate">${conv.total_msgs || 0} communications</span>
           </div>
         </div>
       `;
@@ -162,43 +160,45 @@ async function selectConversation(encodedSender, displaySender, channel) {
   const replyBoxId = channel === 'gmail' ? 'gmail-reply-box' : 'whatsapp-reply-box';
 
   document.getElementById(headerId).innerHTML = `
-    <div class="flex items-center space-x-3">
-      <i class="fa-solid fa-user-circle text-xl ${channel === 'gmail' ? 'text-appleBlue' : 'text-emerald-400'}"></i>
-      <div>
-        <span class="text-white font-semibold text-xs">${displaySender}</span>
-        <p class="text-[10px] text-appleGray">Thread with ${displaySender}</p>
+    <div class="flex items-center justify-between w-full">
+      <div class="flex items-center space-x-3">
+        <i class="fa-solid fa-user-circle text-xl ${channel === 'gmail' ? 'text-appleBlue' : 'text-emerald-400'}"></i>
+        <div>
+          <span class="text-white font-semibold text-xs">${displaySender}</span>
+          <p class="text-[10px] text-appleGray">Audit Timeline Log</p>
+        </div>
       </div>
+      <span class="text-[10px] bg-white/10 px-2.5 py-1 rounded-full text-appleGray font-medium">🔒 Read-Only</span>
     </div>
   `;
-  document.getElementById(replyBoxId).classList.remove('hidden');
-
-  if (channel === 'gmail') {
-    document.getElementById('email-to-input').value = activeSender;
-    document.getElementById('email-subject-input').value = `Re: Conversation`;
-  }
+  
+  const replyBox = document.getElementById(replyBoxId);
+  if (replyBox) replyBox.classList.add('hidden');
 
   const msgContainer = document.getElementById(msgId);
-  msgContainer.innerHTML = '<div class="m-auto text-appleGray text-xs">Loading messages...</div>';
+  msgContainer.innerHTML = '<div class="m-auto text-appleGray text-xs">Loading audit logs...</div>';
 
   try {
     const res = await fetch(`${API}/api/conversations/${encodedSender}?t=${new Date().getTime()}`);
     const messages = await res.json();
 
+    messages.sort((a, b) => new Date(a.message_ts || 0) - new Date(b.message_ts || 0));
+
     msgContainer.innerHTML = messages.map(m => {
       const isOut = m.direction === 'outgoing' || m.sender_email === 'outgoing';
-      
-      // Checking multiple fields backend might have used to save the message
       const contentText = m.raw_text || m.body || m.snippet || m.message || m.text || '';
-      const emailSubject = m.subject ? `<div class="font-semibold text-white text-sm mb-1">Subject: ${escapeHtml(m.subject)}</div>` : '';
+      
+      // Show subject ONLY if channel is gmail
+      const emailSubject = (channel === 'gmail' && m.subject) ? `<div class="font-semibold text-white text-sm mb-1">Subject: ${escapeHtml(m.subject)}</div>` : '';
       
       const isHtml = channel === 'gmail' && /<\/?[a-z][\s\S]*>/i.test(contentText);
       const senderDisplay = isOut ? 'You (Outgoing)' : (m.sender_email || displaySender);
 
       return `
-        <div class="flex flex-col w-full ${isOut ? 'items-end' : 'items-start'}">
+        <div class="flex flex-col w-full ${isOut ? 'items-end' : 'items-start'} mb-3">
           <div class="max-w-[90%] px-4 py-3 rounded-2xl text-xs leading-relaxed break-words shadow-sm ${isOut ? (channel === 'gmail' ? 'bg-appleBlue text-white' : 'bg-emerald-600 text-white') : 'glass-panel text-slate-200 border border-white/10 w-full'}">
             <div class="flex items-center justify-between pb-2 mb-2 border-b border-white/10 text-[10px] opacity-80">
-              <span>From: <strong>${escapeHtml(senderDisplay)}</strong></span>
+              <span>Source: <strong>${escapeHtml(senderDisplay)}</strong></span>
               <span>${formatDateTime(m.message_ts)}</span>
             </div>
             ${emailSubject}
@@ -208,94 +208,7 @@ async function selectConversation(encodedSender, displaySender, channel) {
       `;
     }).join('');
     msgContainer.scrollTop = msgContainer.scrollHeight;
-  } catch (err) { msgContainer.innerHTML = '<div class="m-auto text-appleGray text-xs">Failed to load messages.</div>'; }
-}
-
-async function sendGmailReply() {
-  const text = document.getElementById('gmail-chat-input').value.trim();
-  if (!text || !activeSender) return alert('Please enter a message.');
-
-  const formData = new FormData();
-  formData.append('to', document.getElementById('email-to-input').value || activeSender);
-  formData.append('subject', document.getElementById('email-subject-input').value || 'Re: Conversation');
-  
-  // SENDING MESSAGE IN MULTIPLE KEYS SO BACKEND DOESN'T MISS IT
-  formData.append('message', text);
-  formData.append('body', text);
-  formData.append('text', text);
-  formData.append('raw_text', text);
-
-  const fileInput = document.getElementById('email-file-input');
-  if (fileInput && fileInput.files[0]) formData.append('attachments', fileInput.files[0]);
-
-  try {
-    const res = await fetch(`${API}/api/gmail/send`, { method: 'POST', body: formData });
-    if (res.ok) {
-      document.getElementById('gmail-chat-input').value = '';
-      if(fileInput) fileInput.value = '';
-      document.getElementById('selected-file-name').textContent = '';
-      selectConversation(encodeURIComponent(activeSender), activeSender, 'gmail');
-    } else { alert('Failed to send email.'); }
-  } catch (err) { alert('Network error.'); }
-}
-
-async function sendWhatsAppReply() {
-  const text = document.getElementById('whatsapp-chat-input').value.trim();
-  if (!text || !activeSender) return alert('Please enter a message.');
-
-  try {
-    const res = await fetch(`${API}/api/whatsapp/send`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: activeSender, message: text })
-    });
-    if (res.ok) {
-      document.getElementById('whatsapp-chat-input').value = '';
-      selectConversation(encodeURIComponent(activeSender), activeSender, 'whatsapp');
-    } else { alert('Failed to send WhatsApp.'); }
-  } catch (err) { alert('Network error.'); }
-}
-
-function openComposeModal() { document.getElementById('compose-modal').classList.replace('hidden', 'flex'); }
-function closeComposeModal() { document.getElementById('compose-modal').classList.replace('flex', 'hidden'); } // TYPO FIXED HERE
-
-async function sendNewEmail() {
-  const to = document.getElementById('compose-to').value.trim();
-  const subject = document.getElementById('compose-subject').value.trim();
-  const message = document.getElementById('compose-body').value.trim();
-  
-  if (!to || !message) return alert('Please enter recipient and message.');
-
-  const formData = new FormData();
-  formData.append('to', to);
-  formData.append('subject', subject || 'New Message');
-  
-  // SENDING MESSAGE IN MULTIPLE KEYS SO BACKEND DOESN'T MISS IT
-  formData.append('message', message);
-  formData.append('body', message);
-  formData.append('text', message);
-  formData.append('raw_text', message);
-
-  const fileInput = document.getElementById('compose-file-input');
-  if (fileInput && fileInput.files[0]) formData.append('attachments', fileInput.files[0]);
-
-  try {
-    const res = await fetch(`${API}/api/gmail/send`, { method: 'POST', body: formData });
-    if (res.ok) {
-      alert('Email sent successfully!');
-      closeComposeModal(); // TYPO FIXED HERE
-      document.getElementById('compose-to').value = '';
-      document.getElementById('compose-subject').value = '';
-      document.getElementById('compose-body').value = '';
-      loadConversations('gmail');
-    } else { alert('Failed to send email.'); }
-  } catch (err) { alert('Network error.'); }
-}
-
-function updateFileLabel(input) {
-  if (input.files && input.files[0]) {
-    document.getElementById('selected-file-name').textContent = input.files[0].name;
-  }
+  } catch (err) { msgContainer.innerHTML = '<div class="m-auto text-appleGray text-xs">Failed to load timeline records.</div>'; }
 }
 
 function refreshAll() {

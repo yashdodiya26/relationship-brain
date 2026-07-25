@@ -3,13 +3,8 @@ const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
 const { Groq } = require('groq-sdk');
-const { google } = require('googleapis');
-const multer = require('multer');
-const { getAuthedClient } = require('../gmail/authClient');
-const { sendWhatsAppMessage } = require('../services/whatsappService');
 
 const app = express();
-const upload = multer({ storage: multer.memoryStorage() });
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY || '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' });
 
 app.use(cors());
@@ -84,7 +79,7 @@ app.get('/api/tasks', async (req, res) => {
         const result = await pool.query(`
             SELECT t.*, c.name AS client_name
             FROM tasks t
-            JOIN clients c ON c.id = t.client_id
+            LEFT JOIN clients c ON c.id = t.client_id
             WHERE t.status <> 'done'
             ORDER BY t.due_date NULLS LAST;
         `);
@@ -103,7 +98,7 @@ app.get('/api/meetings', async (req, res) => {
         const result = await pool.query(`
             SELECT m.*, c.name AS client_name, c.email AS client_email, m.meeting_datetime AS ist_meeting_time
             FROM meetings m
-            JOIN clients c ON c.id = m.client_id
+            LEFT JOIN clients c ON c.id = m.client_id
             WHERE m.meeting_datetime >= NOW() - interval '1 day'
             ORDER BY m.meeting_datetime ASC;
         `);
@@ -145,6 +140,7 @@ app.get('/api/messages', async (req, res) => {
             SELECT m.id, m.sender_email, m.subject, m.raw_text, m.message_ts, m.client_id, COALESCE(c.name, m.subject) as client_name
             FROM messages m
             LEFT JOIN clients c ON m.client_id = c.id
+            WHERE m.sender_email NOT LIKE '%status@broadcast%'
             ORDER BY m.message_ts DESC
             LIMIT 50;
         `);
@@ -156,7 +152,7 @@ app.get('/api/messages', async (req, res) => {
 });
 
 /* =========================
-   UNIFIED INBOX & SEND APIs
+   UNIFIED AUDIT CONVERSATIONS APIs
 ========================= */
 app.get('/api/conversations', async (req, res) => {
     try {
@@ -167,19 +163,34 @@ app.get('/api/conversations', async (req, res) => {
 
         let query = `
             SELECT 
-                COALESCE(c.name, m.subject, m.sender_email, 'Unknown Sender') AS sender_email, 
+                CASE 
+                    WHEN c.name IS NOT NULL THEN c.name
+                    WHEN m.sender_email LIKE '%@lid' THEN 'Contact (' || SPLIT_PART(m.sender_email, '@', 1) || ')'
+                    ELSE m.sender_email 
+                END AS sender_email, 
                 m.channel, 
                 MAX(m.message_ts) AS last_time, 
                 COUNT(m.*)::int AS total_msgs
             FROM messages m
             LEFT JOIN clients c ON m.client_id = c.id
+            WHERE m.sender_email NOT LIKE '%status@broadcast%'
+              AND m.sender_email NOT LIKE '%@newsletter%'
+              AND m.sender_email NOT LIKE '%@g.us%'
         `;
         let params = [];
         if (channel) {
-            query += ` WHERE m.channel = $1 `;
+            query += ` AND m.channel = $1 `;
             params.push(channel);
         }
-        query += ` GROUP BY COALESCE(c.name, m.subject, m.sender_email, 'Unknown Sender'), m.channel ORDER BY last_time DESC`;
+
+        query += ` GROUP BY 
+                    CASE 
+                        WHEN c.name IS NOT NULL THEN c.name
+                        WHEN m.sender_email LIKE '%@lid' THEN 'Contact (' || SPLIT_PART(m.sender_email, '@', 1) || ')'
+                        ELSE m.sender_email 
+                    END, 
+                    m.channel 
+                   ORDER BY last_time DESC`;
 
         const result = await pool.query(query, params);
         res.json(result.rows);
@@ -195,7 +206,10 @@ app.get('/api/conversations/:sender', async (req, res) => {
         const result = await pool.query(
             `SELECT m.* FROM messages m 
              LEFT JOIN clients c ON m.client_id = c.id 
-             WHERE m.sender_email = $1 OR m.subject = $1 OR c.name = $1 
+             WHERE (m.sender_email = $1 OR c.name = $1 OR m.subject = $1 OR ('Contact (' || SPLIT_PART(m.sender_email, '@', 1) || ')') = $1)
+               AND m.sender_email NOT LIKE '%status@broadcast%'
+               AND m.sender_email NOT LIKE '%@newsletter%'
+               AND m.sender_email NOT LIKE '%@g.us%'
              ORDER BY m.message_ts ASC`,
             [sender]
         );
@@ -206,106 +220,7 @@ app.get('/api/conversations/:sender', async (req, res) => {
     }
 });
 
-app.post('/api/whatsapp/send', async (req, res) => {
-    try {
-        const { phone, message } = req.body;
-        if (!phone || !message) {
-            return res.status(400).json({ error: "Phone and message are required" });
-        }
-
-        if (typeof sendWhatsAppMessage === 'function') {
-            await sendWhatsAppMessage(phone, message);
-        }
-
-        await pool.query(
-            "INSERT INTO messages (sender_email, raw_text, subject, channel, direction, message_ts) VALUES ($1, $2, $3, $4, $5, NOW())",
-            [phone, message, "Outgoing WhatsApp", "whatsapp", "outgoing"]
-        );
-
-        res.json({ success: true, message: "WhatsApp message sent successfully!" });
-    } catch (err) {
-        console.error(err);
-        res.status(500).json({ error: "Failed to send WhatsApp: " + err.message });
-    }
-});
-
-/* =========================
-   GMAIL SEND API (Subject, CC, BCC, Attachments)
-========================= */
-app.post('/api/gmail/send', upload.array('attachments'), async (req, res) => {
-    try {
-        let { to, cc, bcc, subject, message } = req.body;
-        if (!to || !message) {
-            return res.status(400).json({ error: "Recipient (to) and message are required" });
-        }
-
-        const cleanEmail = (str) => {
-            if (!str) return '';
-            const match = str.match(/<(.+)>/);
-            return match ? match[1].trim() : str.trim();
-        };
-
-        to = cleanEmail(to);
-        const cleanCc = cleanEmail(cc);
-        const cleanBcc = cleanEmail(bcc);
-        const emailSubject = subject || 'No Subject';
-
-        const auth = getAuthedClient();
-        const gmail = google.gmail({ version: 'v1', auth });
-
-        const utf8Subject = `=?utf-8?B?${Buffer.from(emailSubject).toString('base64')}?=`;
-        const boundary = "foo_bar_baz";
-        const hasAttachments = req.files && req.files.length > 0;
-
-        let emailLines = [
-            `To: ${to}`,
-            cleanCc ? `Cc: ${cleanCc}` : '',
-            cleanBcc ? `Bcc: ${cleanBcc}` : '',
-            `Subject: ${utf8Subject}`,
-            'MIME-Version: 1.0'
-        ];
-
-        if (hasAttachments) {
-            emailLines.push(`Content-Type: multipart/mixed; boundary="${boundary}"`, '', `--${boundary}`);
-            emailLines.push('Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: 7bit', '', message);
-
-            for (const file of req.files) {
-                const base64Data = file.buffer.toString('base64');
-                emailLines.push(
-                    `\r\n--${boundary}`,
-                    `Content-Type: ${file.mimetype}; name="${file.originalname}"`,
-                    `Content-Disposition: attachment; filename="${file.originalname}"`,
-                    'Content-Transfer-Encoding: base64',
-                    '',
-                    base64Data
-                );
-            }
-            emailLines.push(`\r\n--${boundary}--`);
-        } else {
-            emailLines.push('Content-Type: text/plain; charset="UTF-8"', '', message);
-        }
-
-        const rawEmail = emailLines.filter(line => line !== '').join('\r\n');
-        const encodedEmail = Buffer.from(rawEmail).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-
-        await gmail.users.messages.send({
-            userId: 'me',
-            requestBody: { raw: encodedEmail }
-        });
-
-        await pool.query(
-            "INSERT INTO messages (sender_email, raw_text, subject, channel, direction, message_ts) VALUES ($1, $2, $3, $4, $5, NOW())",
-            [to, message, emailSubject, 'gmail', 'outgoing']
-        );
-
-        res.json({ success: true, message: "Email sent successfully!" });
-    } catch (err) {
-        console.error("Gmail send error:", err);
-        res.status(500).json({ error: "Failed to send email: " + err.message });
-    }
-});
-
 const PORT = process.env.DASHBOARD_PORT || 4000;
 app.listen(PORT, () => {
-    console.log(`Dashboard running at http://localhost:${PORT}`);
+    console.log(`Audit Dashboard server running at http://localhost:${PORT}`);
 });
