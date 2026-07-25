@@ -5,9 +5,9 @@ const { google } = require('googleapis');
 
 const TOKEN_PATH = path.join(__dirname, '..', '..', 'token.json');
 
-// Scopes: read Gmail + manage Calendar events
+// Scopes: send/modify Gmail + manage Calendar events
 const SCOPES = [
-    'https://www.googleapis.com/auth/gmail.readonly',
+    'https://www.googleapis.com/auth/gmail.modify',
     'https://www.googleapis.com/auth/calendar.events',
 ];
 

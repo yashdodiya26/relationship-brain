@@ -18,7 +18,7 @@ async function createTaskFromClassification({ clientId, messageId, classificatio
         `INSERT INTO tasks (client_id, source_message_id, task_type, description, due_date)
          VALUES ($1, $2, $3, $4, $5)
          RETURNING *`,
-        [clientId, messageId, classification.task_type, classification.task_description, dueDate]
+        [clientId, messageId, classification.task_type, classification.task_description || classification.summary, dueDate]
     );
 }
 

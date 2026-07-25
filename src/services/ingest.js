@@ -31,7 +31,10 @@ async function runGmailSync() {
         if (!client) continue;
 
         const classification = await classifyMessage(msg.rawText);
-
+        console.log("=================================");
+        console.log("Subject:", msg.subject);
+        console.log("AI Response:", classification);
+        console.log("=================================");
         const inserted = await pool.query(
             `INSERT INTO messages (client_id, channel, direction, external_id, raw_text, subject, classified, message_ts)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -72,13 +75,21 @@ async function runGmailSync() {
     console.log('Sync complete.');
 }
 
+async function startApp() {
+    console.log("🚀 Automation started: Syncing Gmail every 30 seconds...");
+    
+    // Pehli baar script chalte hi immediately sync karega
+    await runGmailSync().catch(err => console.error('Initial Ingest failed:', err));
+
+    // Har 30 seconds mein trigger karega
+    setInterval(async () => {
+        console.log(`\n🔄 Running automatic sync at: ${new Date().toLocaleTimeString()}`);
+        await runGmailSync().catch(err => console.error('Interval Ingest failed:', err));
+    }, 30000); 
+}
+
 if (require.main === module) {
-    runGmailSync()
-        .then(() => process.exit(0))
-        .catch((err) => {
-            console.error('Ingest failed:', err);
-            process.exit(1);
-        });
+    startApp();
 }
 
 module.exports = { runGmailSync };
