@@ -173,15 +173,22 @@ app.get('/api/conversations', async (req, res) => {
                 COUNT(m.*)::int AS total_msgs
             FROM messages m
             LEFT JOIN clients c ON m.client_id = c.id
-            WHERE m.sender_email NOT LIKE '%status@broadcast%'
-              AND m.sender_email NOT LIKE '%@newsletter%'
-              AND m.sender_email NOT LIKE '%@g.us%'
+            WHERE 1=1
         `;
         let params = [];
         if (channel) {
             query += ` AND m.channel = $1 `;
             params.push(channel);
         }
+
+        // WhatsApp ke liye extra filters sirf tabhi lagen jab channel whatsapp ho, gmail par na lagen
+        query += ` AND (
+            m.channel != 'whatsapp' OR (
+                m.sender_email NOT LIKE '%status@broadcast%'
+                AND m.sender_email NOT LIKE '%@newsletter%'
+                AND m.sender_email NOT LIKE '%@g.us%'
+            )
+        )`;
 
         query += ` GROUP BY 
                     CASE 
@@ -207,9 +214,13 @@ app.get('/api/conversations/:sender', async (req, res) => {
             `SELECT m.* FROM messages m 
              LEFT JOIN clients c ON m.client_id = c.id 
              WHERE (m.sender_email = $1 OR c.name = $1 OR m.subject = $1 OR ('Contact (' || SPLIT_PART(m.sender_email, '@', 1) || ')') = $1)
-               AND m.sender_email NOT LIKE '%status@broadcast%'
-               AND m.sender_email NOT LIKE '%@newsletter%'
-               AND m.sender_email NOT LIKE '%@g.us%'
+               AND (
+                   m.channel != 'whatsapp' OR (
+                       m.sender_email NOT LIKE '%status@broadcast%'
+                       AND m.sender_email NOT LIKE '%@newsletter%'
+                       AND m.sender_email NOT LIKE '%@g.us%'
+                   )
+               )
              ORDER BY m.message_ts ASC`,
             [sender]
         );
