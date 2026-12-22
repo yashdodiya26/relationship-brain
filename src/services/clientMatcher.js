@@ -12,10 +12,12 @@ async function findOrCreateClientByEmail(email) {
 
     const guessedName = email.split('@')[0];
     const inserted = await pool.query(
-        `INSERT INTO clients (name, email) VALUES ($1, $2) RETURNING *`,
+        `INSERT INTO clients (name, email) VALUES ($1, $2) ON CONFLICT (organization_id,email) DO NOTHING RETURNING *`,
         [guessedName, email]
     );
-    return inserted.rows[0];
+    if(inserted.rows[0]) return inserted.rows[0];
+    const retry=await pool.query('SELECT * FROM clients WHERE email=$1',[email]);
+    return retry.rows[0] || null;
 }
 
 module.exports = { findOrCreateClientByEmail };

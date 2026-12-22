@@ -24,6 +24,13 @@ pool.on('error', (err) => console.error('[db] idle client error:', err.message))
 const workspaceContext = new AsyncLocalStorage();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 async function systemQuery(sql, params) { return pool.query(sql, params); }
+async function systemTransaction(fn) {
+    const client=await pool.connect();
+    let discard=false;
+    try {await client.query('BEGIN');const result=await fn(client);await client.query('COMMIT');return result;}
+    catch(err){try{await client.query('ROLLBACK');}catch(_){discard=true;}throw err;}
+    finally{client.release(discard);}
+}
 async function defaultWorkspace() {
     const {rows} = await systemQuery("SELECT id,name FROM public.organizations WHERE slug='default'");
     if(rows.length!==1) throw new Error('Default workspace unavailable');
@@ -49,4 +56,4 @@ async function query(sql,params) {
         throw err;
     } finally {client.release(discard);}
 }
-module.exports = {query,systemQuery,defaultWorkspace,runInWorkspace,currentWorkspace,end:()=>pool.end()};
+module.exports = {query,systemQuery,systemTransaction,defaultWorkspace,runInWorkspace,currentWorkspace,end:()=>pool.end()};

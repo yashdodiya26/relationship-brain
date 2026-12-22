@@ -10,9 +10,10 @@ const { findOrCreateClientByEmail } = require('./clientMatcher');
 
 async function processMessages(messages, accountId) {
     let imported = 0;
+    const mailboxKey = accountId == null ? 'legacy' : 'account:'+accountId;
     for (const msg of messages) {
         const existing = await pool.query(
-            "SELECT id, email_account_id, gmail_metadata FROM messages WHERE channel='gmail' AND external_id=$1", [msg.externalId]);
+            "SELECT id, email_account_id, gmail_metadata FROM messages WHERE channel='gmail' AND external_id=$1 AND gmail_mailbox_key=$2", [msg.externalId,mailboxKey]);
         if (existing.rows.length) {
             // Never overwrite a different mailbox's message or previous classifications.
             if (existing.rows[0].email_account_id === accountId && !existing.rows[0].gmail_metadata) {
@@ -25,8 +26,8 @@ async function processMessages(messages, accountId) {
         const client = await findOrCreateClientByEmail(msg.clientEmail || msg.fromEmail);
         const classification = await classifyMessage(msg.rawText);
         const result = await pool.query(
-            "INSERT INTO messages(client_id,channel,direction,external_id,raw_text,html_body,subject,classified,message_ts,sender_email,email_account_id,gmail_thread_id,gmail_metadata) VALUES($1,'gmail',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(channel,external_id) DO NOTHING RETURNING id",
-            [client?.id || null,msg.direction,msg.externalId,msg.rawText,msg.htmlBody,msg.subject,classification,msg.messageTs,msg.fromEmail,accountId,msg.threadId,msg.metadata]);
+            "INSERT INTO messages(client_id,channel,direction,external_id,raw_text,html_body,subject,classified,message_ts,sender_email,email_account_id,gmail_thread_id,gmail_metadata,gmail_mailbox_key) VALUES($1,'gmail',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(organization_id,channel,gmail_mailbox_key,external_id) DO NOTHING RETURNING id",
+            [client?.id || null,msg.direction,msg.externalId,msg.rawText,msg.htmlBody,msg.subject,classification,msg.messageTs,msg.fromEmail,accountId,msg.threadId,msg.metadata,mailboxKey]);
         imported += result.rowCount;
     }
     return imported;
@@ -105,10 +106,18 @@ async function runGmailSync() {
     return result;
 }
 
+// One bounded workspace per invocation; lease prevents parallel cron workers and rotates fairly.
+async function runScheduledGmailSync() {
+    const {rows}=await pool.systemQuery("WITH next AS (SELECT o.id FROM organizations o WHERE (o.worker_lease_until IS NULL OR o.worker_lease_until<now()) AND (o.slug='default' OR EXISTS(SELECT 1 FROM email_accounts a WHERE a.organization_id=o.id AND a.status='active')) ORDER BY o.last_worker_at ASC NULLS FIRST,o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED) UPDATE organizations o SET last_worker_at=now(),worker_lease_until=now()+interval '90 seconds' FROM next WHERE o.id=next.id RETURNING o.id,o.name,o.slug");
+    if(!rows.length)return {accountsProcessed:0,fetched:0,imported:0,errors:0,busy:1,pending:0};
+    const o=rows[0];
+    try {return await pool.runInWorkspace({id:o.id,name:o.name,role:'owner',legacy:o.slug==='default'},runGmailSync);}
+    finally {await pool.systemQuery("UPDATE organizations SET worker_lease_until=NULL WHERE id=$1",[o.id]);}
+}
 async function startApp() {
     console.log('Automation started: Gmail sync every 30 seconds...');
     const tick = async () => {try {await runGmailSync();} catch(err){console.error('Sync failed:',err.code || 'unknown');} finally {setTimeout(tick,30000);}};
     await tick();
 }
 if(require.main===module) startApp();
-module.exports={runGmailSync,nextWindow};
+module.exports={runGmailSync,runScheduledGmailSync,nextWindow};

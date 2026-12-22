@@ -102,7 +102,7 @@ button.link{background:none;border:0;color:#c62828;cursor:pointer;margin-left:8p
             await pool.query(
                 `INSERT INTO email_accounts (provider, email, refresh_token_enc, status)
                  VALUES ('gmail', $1, $2, 'active')
-                 ON CONFLICT (provider, email) DO UPDATE SET refresh_token_enc = EXCLUDED.refresh_token_enc, status = 'active'`,
+                 ON CONFLICT (organization_id, provider, email) DO UPDATE SET refresh_token_enc = EXCLUDED.refresh_token_enc, status = 'active'`,
                 [email, encrypt(tokens.refresh_token)]
             );
             await auditSecurityEvent('gmail_connected');
