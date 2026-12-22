@@ -1,6 +1,7 @@
 const API = '';
 let activeSender = null;
 let currentTab = 'overview';
+let gmailAutoSyncTimer = null;
 
 function timeAgo(dateStr) {
   if (!dateStr || dateStr === 'never') return 'never';
@@ -26,6 +27,17 @@ function escapeHtml(str) {
 
 function escapeForIframe(html) {
   return String(html || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+}
+
+function emailPreviewDocument(html) {
+  let documentHtml = String(html || '');
+  const policy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src https: data:; style-src \'unsafe-inline\' https:; font-src https: data:;">';
+  if (/<head[^>]*>/i.test(documentHtml)) {
+    documentHtml = documentHtml.replace(/<head([^>]*)>/i, (match) => match + policy);
+  } else {
+    documentHtml = '<!doctype html><html><head><meta charset="utf-8">' + policy + '</head><body>' + documentHtml + '</body></html>';
+  }
+  return documentHtml;
 }
 
 function toggleSidebar() {
@@ -62,7 +74,17 @@ function switchTab(tabName) {
   document.getElementById('page-title').textContent = titles[tabName] || 'Dashboard';
 
   if (tabName === 'overview') refreshAll();
-  if (tabName === 'gmail') loadConversations('gmail');
+  if (gmailAutoSyncTimer) {
+    clearInterval(gmailAutoSyncTimer);
+    gmailAutoSyncTimer = null;
+  }
+  if (tabName === 'gmail') {
+    loadConversations('gmail');
+    syncGmail();
+    gmailAutoSyncTimer = setInterval(() => {
+      if (currentTab === 'gmail') syncGmail();
+    }, 5 * 60 * 1000);
+  }
   if (tabName === 'whatsapp') loadConversations('whatsapp');
   if (tabName === 'clients') loadClients();
   if (tabName === 'tasks') loadTasks();
@@ -224,11 +246,10 @@ async function selectConversation(encodedSender, displaySender, channel) {
     msgContainer.innerHTML = messages.map(m => {
       const isOut = m.direction === 'outgoing' || m.sender_email === 'outgoing';
       const contentText = m.raw_text || m.body || m.snippet || m.message || m.text || '';
+      const emailHtml = channel === 'gmail' ? (m.html_body || '') : '';
       
       // Show subject ONLY if channel is gmail
       const emailSubject = (channel === 'gmail' && m.subject) ? `<div class="font-semibold text-white text-sm mb-1">Subject: ${escapeHtml(m.subject)}</div>` : '';
-      
-      const isHtml = channel === 'gmail' && /<\/?[a-z][\s\S]*>/i.test(contentText);
       const senderDisplay = isOut ? 'You (Outgoing)' : (m.sender_email || displaySender);
 
       return `
@@ -239,7 +260,7 @@ async function selectConversation(encodedSender, displaySender, channel) {
               <span>${formatDateTime(m.message_ts)}</span>
             </div>
             ${emailSubject}
-            ${isHtml && !isOut ? `<div class="bg-white text-black p-3 rounded-xl overflow-hidden mt-2"><iframe srcdoc="${escapeForIframe(contentText)}" class="w-full h-72 border-0" sandbox="allow-same-origin"></iframe></div>` : `<div class="whitespace-pre-wrap">${escapeHtml(contentText) || '<em class="text-white/50">No text content available</em>'}</div>`}
+            ${emailHtml && !isOut ? `<div class="bg-white rounded-xl overflow-hidden mt-2"><iframe title="Email content" loading="lazy" referrerpolicy="no-referrer" srcdoc="${escapeForIframe(emailPreviewDocument(emailHtml))}" class="w-full h-[520px] border-0 bg-white" sandbox=""></iframe></div>` : `<div class="whitespace-pre-wrap">${escapeHtml(contentText) || '<em class="text-white/50">No text content available</em>'}</div>`}
           </div>
         </div>
       `;
