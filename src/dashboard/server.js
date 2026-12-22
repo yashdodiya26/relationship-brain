@@ -91,11 +91,12 @@ app.post('/api/sync/gmail', async (req, res) => {
 
 app.use(createConnectRouter());
 app.use((req,res,next)=>{
-    if(['/command-center.html','/customer.html'].includes(req.path) && !['owner','admin'].includes(req.workspace?.role)) return res.sendStatus(403);
+    if(['/command-center.html','/customer.html','/inbox.html'].includes(req.path) && !['owner','admin'].includes(req.workspace?.role)) return res.sendStatus(403);
     next();
 });
 app.use(express.static(path.join(__dirname, 'public')));
 require('../services/customer360').mountCustomer360(app, pool);
+require('../services/unifiedInbox').mountUnifiedInbox(app, pool);
 
 // Gmail-specific routes, all behind the existing dashboard login.
 app.get('/api/gmail/status', async (req,res) => {
