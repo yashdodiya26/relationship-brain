@@ -66,7 +66,7 @@ button.link{background:none;border:0;color:#c62828;cursor:pointer;margin-left:8p
     router.get('/connect/google', (req, res) => {
         const nonce = crypto.randomBytes(16).toString('base64url');
         const exp = Date.now() + STATE_TTL_MS;
-        const state = `${nonce}.${exp}.${sign('o' + nonce + exp)}`;
+        const state = `${nonce}.${exp}.${sign('o' + nonce + exp + req.workspace.id)}`;
         res.append('Set-Cookie', cookieString(STATE_COOKIE, state, STATE_TTL_MS));
         const url = oauthClient().generateAuthUrl({
             access_type: 'offline',
@@ -86,7 +86,7 @@ button.link{background:none;border:0;color:#c62828;cursor:pointer;margin-left:8p
             const cookieState = parseCookies(req)[STATE_COOKIE];
             const [nonce, exp, sig] = String(state || '').split('.');
             const valid = cookieState && state && safeEqual(cookieState, state) && nonce && exp && sig &&
-                Number(exp) > Date.now() && safeEqual(sig, sign('o' + nonce + exp));
+                Number(exp) > Date.now() && safeEqual(sig, sign('o' + nonce + exp + req.workspace.id));
             res.append('Set-Cookie', cookieString(STATE_COOKIE, '', 0));
             if (!valid || !code) return res.redirect('/connect?m=state');
 
