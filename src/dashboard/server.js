@@ -87,6 +87,7 @@ app.post('/api/sync/gmail', async (req, res) => {
 
 app.use(createConnectRouter());
 app.use(express.static(path.join(__dirname, 'public')));
+require('../services/customer360').mountCustomer360(app, pool);
 
 // Gmail-specific routes, all behind the existing dashboard login.
 app.get('/api/gmail/status', async (req,res) => {
