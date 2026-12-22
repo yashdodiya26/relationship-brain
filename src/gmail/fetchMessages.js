@@ -50,6 +50,17 @@ function getHeader(headers, name) {
  * First sync (no afterTimestamp) looks back GMAIL_BACKFILL_DAYS (default 30).
  * At most GMAIL_MAX_MESSAGES_PER_SYNC (default 200) messages per run, so one big mailbox cannot hog the server.
  */
+async function fetchGmailMessageBody(messageId, authClient) {
+    const auth = authClient || getAuthedClient();
+    const gmail = google.gmail({ version: 'v1', auth });
+    const msgRes = await gmail.users.messages.get({ userId: 'me', id: messageId, format: 'full' });
+    const bodies = extractBodies(msgRes.data.payload);
+    return {
+        rawText: bodies.text || htmlToText(bodies.html),
+        htmlBody: bodies.html.slice(0, 1000000),
+    };
+}
+
 async function fetchNewGmailMessages(afterTimestamp, authClient) {
     const auth = authClient || getAuthedClient();
     const gmail = google.gmail({ version: 'v1', auth });
@@ -89,4 +100,4 @@ async function fetchNewGmailMessages(afterTimestamp, authClient) {
     return results;
 }
 
-module.exports = { fetchNewGmailMessages };
+module.exports = { fetchNewGmailMessages, fetchGmailMessageBody };
