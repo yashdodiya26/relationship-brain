@@ -1,146 +1,113 @@
 require('dotenv').config();
 const fs = require('fs');
+const crypto = require('crypto');
 const pool = require('../db/pool');
-const { fetchNewGmailMessages, fetchGmailMessageBody } = require('../gmail/fetchMessages');
+const { fetchGmailPage, fetchGmailMessageBody, fetchNewGmailMessages } = require('../gmail/fetchMessages');
 const { TOKEN_PATH } = require('../gmail/authClient');
-const { listActiveAccounts, getAuthClientForAccount, markNeedsReconnect, touchLastSync } = require('../gmail/accounts');
+const { listActiveAccounts, getAuthClientForAccount, markNeedsReconnect } = require('../gmail/accounts');
 const { classifyMessage } = require('../classifier/gemini');
 const { findOrCreateClientByEmail } = require('./clientMatcher');
-const { createTaskFromClassification } = require('../tasks/taskEngine');
-const { createMeetingEvent } = require('./calendarSync');
-
-async function getLastSyncTimestamp(accountId) {
-    const res = accountId
-        ? await pool.query(`SELECT MAX(message_ts) AS last_ts FROM messages WHERE channel = 'gmail' AND email_account_id = $1`, [accountId])
-        : await pool.query(`SELECT MAX(message_ts) AS last_ts FROM messages WHERE channel = 'gmail' AND email_account_id IS NULL`);
-    const lastTs = res.rows[0].last_ts;
-    // Re-fetch a short overlap so messages arriving close together are not skipped.
-    // external_id uniqueness makes the overlap safe to process more than once.
-    return lastTs ? Math.max(0, Math.floor(new Date(lastTs).getTime() / 1000) - 300) : null;
-}
 
 async function processMessages(messages, accountId) {
     let imported = 0;
     for (const msg of messages) {
-        const client = await findOrCreateClientByEmail(msg.fromEmail);
-        if (!client) continue;
-
+        const existing = await pool.query(
+            "SELECT id, email_account_id, gmail_metadata FROM messages WHERE channel='gmail' AND external_id=$1", [msg.externalId]);
+        if (existing.rows.length) {
+            // Never overwrite a different mailbox's message or previous classifications.
+            if (existing.rows[0].email_account_id === accountId && !existing.rows[0].gmail_metadata) {
+                await pool.query(
+                    "UPDATE messages SET gmail_thread_id=$1, gmail_metadata=$2, direction=$3, html_body=COALESCE(NULLIF(html_body,''),$4) WHERE id=$5 AND gmail_metadata IS NULL",
+                    [msg.threadId, msg.metadata, msg.direction, msg.htmlBody, existing.rows[0].id]);
+            }
+            continue;
+        }
+        const client = await findOrCreateClientByEmail(msg.clientEmail || msg.fromEmail);
         const classification = await classifyMessage(msg.rawText);
-        // Log ids/intent only - never message content or customer data.
-        console.log(`[ingest] msg ${msg.externalId} -> ${classification.intent}`);
-
-        const columns = ['client_id', 'channel', 'direction', 'external_id', 'raw_text', 'html_body', 'subject', 'classified', 'message_ts', 'sender_email'];
-        const values = [client.id, msg.channel, msg.direction, msg.externalId, msg.rawText, msg.htmlBody || '', msg.subject, classification, msg.messageTs, msg.fromEmail];
-        if (accountId) { columns.push('email_account_id'); values.push(accountId); }
-
-        const placeholders = values.map((_, i) => `$${i + 1}`).join(', ');
-        const inserted = await pool.query(
-            `INSERT INTO messages (${columns.join(', ')}) VALUES (${placeholders})
-             ON CONFLICT (channel, external_id) DO NOTHING RETURNING id`,
-            values
-        );
-        if (inserted.rows.length === 0) continue;
-        imported += 1;
-        const messageId = inserted.rows[0].id;
-
-        if (classification.intent === 'task_request') {
-            await createTaskFromClassification({ clientId: client.id, messageId, classification });
-        }
-        if (classification.intent === 'meeting_proposal' && classification.meeting_datetime && fs.existsSync(TOKEN_PATH)) {
-            // Calendar still uses the legacy token.json (Calendar is not part of one-click connect).
-            await createMeetingEvent({ clientId: client.id, messageId, clientName: client.name, meetingIso: classification.meeting_datetime, summary: classification.summary });
-        }
+        const result = await pool.query(
+            "INSERT INTO messages(client_id,channel,direction,external_id,raw_text,html_body,subject,classified,message_ts,sender_email,email_account_id,gmail_thread_id,gmail_metadata) VALUES($1,'gmail',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(channel,external_id) DO NOTHING RETURNING id",
+            [client?.id || null,msg.direction,msg.externalId,msg.rawText,msg.htmlBody,msg.subject,classification,msg.messageTs,msg.fromEmail,accountId,msg.threadId,msg.metadata]);
+        imported += result.rowCount;
     }
     return imported;
 }
 
-async function backfillHtmlBodies(accountId, authClient) {
-    const pending = await pool.query(
-        `SELECT id, external_id FROM messages
-         WHERE channel = 'gmail' AND html_body IS NULL
-           AND email_account_id IS NOT DISTINCT FROM $1
-         ORDER BY message_ts DESC LIMIT 25`,
-        [accountId]
-    );
-    let updated = 0;
-    for (const row of pending.rows) {
-        try {
-            const body = await fetchGmailMessageBody(row.external_id, authClient);
-            await pool.query(
-                `UPDATE messages
-                 SET html_body = $1,
-                     raw_text = CASE WHEN COALESCE(raw_text, '') = '' THEN $2 ELSE raw_text END
-                 WHERE id = $3 AND html_body IS NULL`,
-                [body.htmlBody || '', body.rawText || '', row.id]
-            );
-            updated += 1;
-        } catch (err) {
-            console.warn(`[ingest] Could not refresh stored Gmail body ${row.external_id}:`, err.message);
-        }
-    }
-    return updated;
+function nextWindow(state, now = Math.floor(Date.now() / 1000)) {
+    if (state?.before && state?.pageToken) return state;
+    const days = Math.max(1, Math.min(365, Number(process.env.GMAIL_BACKFILL_DAYS) || 30));
+    return { after: state?.completedThrough ? Math.max(0,state.completedThrough-300) : now-days*86400, before: now+1, pageToken:null };
 }
 
-async function syncOne(accountId, authClient) {
-    const after = await getLastSyncTimestamp(accountId);
-    const messages = await fetchNewGmailMessages(after, authClient);
-    console.log(`[ingest] ${accountId ? 'account ' + accountId : 'legacy token'}: ${messages.length} new message(s)`);
-    const imported = await processMessages(messages, accountId);
-    const htmlBackfilled = await backfillHtmlBodies(accountId, authClient);
-    if (accountId) await touchLastSync(accountId);
-    return { fetched: messages.length, imported, htmlBackfilled };
+async function syncAccount(acc) {
+    const lease = crypto.randomUUID();
+    const claim = await pool.query(
+        "UPDATE email_accounts SET sync_lease_id=$1,sync_lease_until=now()+interval '90 seconds' WHERE id=$2 AND status='active' AND (sync_lease_until IS NULL OR sync_lease_until<now()) RETURNING sync_state",
+        [lease,acc.id]);
+    if (!claim.rowCount) return { busy: true };
+    let window = nextWindow(claim.rows[0].sync_state);
+    try {
+        const auth = await getAuthClientForAccount(acc.id);
+        let page;
+        try { page = await fetchGmailPage(window,auth,acc.email); }
+        catch (err) {
+            // An expired page token restarts the same bounded search, never advances its checkpoint.
+            if (window.pageToken && Number(err.response?.status || err.code) === 400) {
+                window = {...window,pageToken:null};
+                page = await fetchGmailPage(window,auth,acc.email);
+            } else throw err;
+        }
+        const imported = await processMessages(page.messages,acc.id);
+        const state = page.nextPageToken ? {...window,pageToken:page.nextPageToken} : {completedThrough:window.before};
+        await pool.query(
+            "UPDATE email_accounts SET sync_state=$1,last_sync_at=now(),sync_error=NULL WHERE id=$2 AND sync_lease_id=$3",
+            [state,acc.id,lease]);
+        return { fetched:page.messages.length, imported, pending:!!page.nextPageToken };
+    } catch (err) {
+        const revoked = /invalid_grant|unauthorized_client/i.test(err.message || '') || err?.response?.data?.error === 'invalid_grant';
+        if (revoked) await markNeedsReconnect(acc.id);
+        await pool.query("UPDATE email_accounts SET sync_error=$1 WHERE id=$2 AND sync_lease_id=$3",
+            [revoked?'Gmail authorization expired. Reconnect required.':'Sync interrupted; retry will resume the current page.',acc.id,lease]);
+        console.error('[ingest] Account sync failed:',acc.id,err.response?.status || err.code || 'unknown');
+        throw err;
+    } finally {
+        await pool.query("UPDATE email_accounts SET sync_lease_id=NULL,sync_lease_until=NULL WHERE id=$1 AND sync_lease_id=$2",[acc.id,lease]);
+    }
 }
 
 async function runGmailSync() {
-    // Safe additive schema upgrade for existing Supabase deployments.
-    await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS html_body TEXT');
-    let accounts = [];
-    const result = { accountsProcessed: 0, fetched: 0, imported: 0, errors: 0 };
-    try {
-        accounts = await listActiveAccounts();
-    } catch (err) {
-        result.errors += 1;
-        console.warn('[ingest] Could not list connected Gmail accounts:', err.message);
-    }
-
+    const result = { accountsProcessed:0, fetched:0, imported:0, errors:0, pending:0, busy:0 };
+    const accounts = await listActiveAccounts();
+    // Rotate across mailboxes by oldest last-sync timestamp, to avoid starving later accounts.
+    const deadline = Date.now()+42000;
     for (const acc of accounts) {
+        if(Date.now()>deadline) { result.pending++; break; }
         try {
-            const stats = await syncOne(acc.id, await getAuthClientForAccount(acc.id));
-            result.accountsProcessed += 1;
+            const stats = await syncAccount(acc);
+            if(stats.busy) {result.busy++;continue;}
+            result.accountsProcessed++;
             result.fetched += stats.fetched;
             result.imported += stats.imported;
-        } catch (err) {
-            result.errors += 1;
-            const revoked = /invalid_grant|unauthorized_client|invalid_request/i.test(err.message || '') || err?.response?.data?.error === 'invalid_grant';
-            if (revoked) {
-                await markNeedsReconnect(acc.id);
-                console.error(`[ingest] account ${acc.id} needs reconnect (token revoked/expired).`);
-            } else {
-                console.error(`[ingest] account ${acc.id} failed:`, err.message);
-            }
-        }
+            if(stats.pending) result.pending++;
+        } catch (_) {result.errors++;}
     }
-
-    if (fs.existsSync(TOKEN_PATH)) {
+    // Legacy local token remains supported; connected mailboxes use persisted cursors.
+    if (!accounts.length && fs.existsSync(TOKEN_PATH)) {
         try {
-            const stats = await syncOne(null, undefined);
-            result.fetched += stats.fetched;
-            result.imported += stats.imported;
-        } catch (err) {
-            result.errors += 1;
-            console.error('[ingest] legacy sync failed:', err.message);
-        }
+            const {rows} = await pool.query("SELECT MAX(message_ts) AS last_ts FROM messages WHERE channel='gmail' AND email_account_id IS NULL");
+            const after = rows[0].last_ts ? Math.floor(new Date(rows[0].last_ts).getTime()/1000)-300 : null;
+            const messages = await fetchNewGmailMessages(after);
+            result.fetched += messages.length;
+            result.imported += await processMessages(messages,null);
+        } catch (_) {result.errors++;}
     }
-    console.log('Sync complete.', result);
+    console.log('Sync complete.',result);
     return result;
 }
 
 async function startApp() {
     console.log('Automation started: Gmail sync every 30 seconds...');
-    await runGmailSync().catch((err) => console.error('Initial ingest failed:', err));
-    setInterval(() => runGmailSync().catch((err) => console.error('Interval ingest failed:', err)), 30000);
+    const tick = async () => {try {await runGmailSync();} catch(err){console.error('Sync failed:',err.code || 'unknown');} finally {setTimeout(tick,30000);}};
+    await tick();
 }
-
-if (require.main === module) startApp();
-
-module.exports = { runGmailSync };
+if(require.main===module) startApp();
+module.exports={runGmailSync,nextWindow};
