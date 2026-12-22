@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { google } = require('googleapis');
 const pool = require('../db/pool');
 const { encrypt } = require('../security/crypto');
-const { sign, safeEqual, parseCookies, cookieString } = require('../security/auth');
+const { sign, safeEqual, parseCookies, cookieString, auditSecurityEvent } = require('../security/auth');
 const { getRefreshToken } = require('../gmail/accounts');
 
 // Least privilege: read-only mail access. (No send, no modify, no calendar.)
@@ -105,6 +105,7 @@ button.link{background:none;border:0;color:#c62828;cursor:pointer;margin-left:8p
                  ON CONFLICT (provider, email) DO UPDATE SET refresh_token_enc = EXCLUDED.refresh_token_enc, status = 'active'`,
                 [email, encrypt(tokens.refresh_token)]
             );
+            await auditSecurityEvent('gmail_connected');
             return res.redirect('/connect?m=ok');
         } catch (err) {
             console.error('[connect] callback failed:', err.message); // never log tokens/codes
@@ -118,7 +119,8 @@ button.link{background:none;border:0;color:#c62828;cursor:pointer;margin-left:8p
             const token = await getRefreshToken(id);
             await oauthClient().revokeToken(token).catch(() => {}); // best effort: revoke at Google too
         } catch (_) { /* already gone or undecryptable */ }
-        await pool.query(`DELETE FROM email_accounts WHERE id = $1`, [id]);
+        const removed = await pool.query(`DELETE FROM email_accounts WHERE id = $1`, [id]);
+        if (removed.rowCount) await auditSecurityEvent('gmail_disconnected');
         res.redirect('/connect?m=removed');
     });
 

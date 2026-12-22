@@ -6,7 +6,7 @@ const pool = require('../db/pool');
 const { runGmailSync } = require('../services/ingest');
 const { getAuthClientForAccount } = require('../gmail/accounts');
 const { fetchGmailAttachment } = require('../gmail/fetchMessages');
-const { securityHeaders, requireAuth, mountAuthRoutes, secret, safeEqual } = require('../security/auth');
+const { securityHeaders, requireAuth, mountAuthRoutes, secret, safeEqual, requireSameOriginForWrites } = require('../security/auth');
 const { createConnectRouter } = require('../routes/connect');
 
 // Fail closed: refuse to start without login configured.
@@ -21,6 +21,7 @@ app.set('trust proxy', 1); // behind nginx/caddy/ALB so req.ip and secure cookie
 app.disable('x-powered-by');
 
 app.use(securityHeaders);
+app.use(requireSameOriginForWrites);
 // Same-origin dashboard needs no CORS. Allow other origins only if explicitly listed.
 if (process.env.CORS_ORIGINS) {
     app.use(cors({ origin: process.env.CORS_ORIGINS.split(',').map((s) => s.trim()), credentials: true }));

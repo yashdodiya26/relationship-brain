@@ -1,5 +1,6 @@
 // Minimal, dependency-free login for the dashboard: one shared password -> signed, expiring session cookie.
 const crypto = require('crypto');
+const pool = require('../db/pool');
 
 const COOKIE = 'rb_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -21,16 +22,18 @@ function safeEqual(a, b) {
 }
 
 function parseCookies(req) {
-    const out = {};
+    const out = Object.create(null);
     for (const part of (req.headers.cookie || '').split(';')) {
         const i = part.indexOf('=');
-        if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+        if (i > 0) {
+            try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); } catch (_) { /* Ignore malformed cookies. */ }
+        }
     }
     return out;
 }
 
 function cookieString(name, value, maxAgeMs) {
-    const secure = (process.env.PUBLIC_BASE_URL || '').startsWith('https://') ? '; Secure' : '';
+    const secure = (process.env.VERCEL || (process.env.PUBLIC_BASE_URL || '').startsWith('https://')) ? '; Secure' : '';
     return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}${secure}`;
 }
 
@@ -43,7 +46,8 @@ function hasSession(req) {
     const raw = parseCookies(req)[COOKIE];
     if (!raw) return false;
     const [exp, sig] = raw.split('.');
-    if (!exp || !sig || Number(exp) < Date.now()) return false;
+    const expires = Number(exp);
+    if (!exp || !sig || !Number.isSafeInteger(expires) || expires <= Date.now() || expires > Date.now()+SESSION_TTL_MS+60000) return false;
     return safeEqual(sig, sign('s' + exp));
 }
 
@@ -67,13 +71,37 @@ function requireAuth(req, res, next) {
 }
 
 // --- login / logout routes -------------------------------------------------
-const attempts = new Map(); // ip -> { count, resetAt }
-function tooManyAttempts(ip) {
-    const now = Date.now();
-    const rec = attempts.get(ip);
-    if (!rec || rec.resetAt < now) { attempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 }); return false; }
-    rec.count += 1;
-    return rec.count > 5;
+// Persist counters across serverless instances. The bucket is an HMAC, not a raw IP.
+function loginBucket(ip) { return sign('login-rate:' + String(ip || 'unknown')); }
+
+async function countAttempt(bucket) {
+    const {rows} = await pool.query(
+        "INSERT INTO rb_private.login_attempts(bucket,attempts,reset_at) VALUES($1,1,now()+interval '15 minutes') ON CONFLICT(bucket) DO UPDATE SET attempts=CASE WHEN login_attempts.reset_at<=now() THEN 1 ELSE LEAST(login_attempts.attempts+1,6) END, reset_at=CASE WHEN login_attempts.reset_at<=now() THEN now()+interval '15 minutes' ELSE login_attempts.reset_at END RETURNING attempts",
+        [bucket]);
+    return Number(rows[0].attempts);
+}
+
+async function auditSecurityEvent(event) {
+    try { await pool.query('INSERT INTO rb_private.security_events(event_type) VALUES($1)',[event]); }
+    catch (err) { console.warn('[security] audit write failed:',err.code || 'unknown'); }
+}
+
+// Reject browser cross-origin writes before any state-changing routes run.
+function requireSameOriginForWrites(req,res,next) {
+    if (['GET','HEAD','OPTIONS'].includes(req.method)) return next();
+    const origin=req.get('origin');
+    const site=req.get('sec-fetch-site');
+    if(site==='cross-site') return res.status(403).json({error:'Cross-origin request denied'});
+    if(origin) {
+        try {
+            const url=new URL(origin);
+            const httpsRequired=!!process.env.VERCEL || (process.env.PUBLIC_BASE_URL||'').startsWith('https://');
+            if(url.host===req.get('host') && (httpsRequired?url.protocol==='https:':['http:','https:'].includes(url.protocol))) return next();
+        } catch (_) {}
+        return res.status(403).json({error:'Cross-origin request denied'});
+    }
+    if(site==='same-origin') return next();
+    return res.status(403).json({error:'Request origin required'});
 }
 
 function loginPage(error) {
@@ -91,20 +119,34 @@ button{background:#1a73e8;color:#fff;border:0;border-radius:6px;cursor:pointer}.
 function mountAuthRoutes(app, express) {
     app.get('/healthz', (req, res) => res.json({ ok: true }));
     app.get('/login', (req, res) => res.type('html').send(loginPage('')));
-    app.post('/login', express.urlencoded({ extended: false, limit: '2kb' }), (req, res) => {
-        if (tooManyAttempts(req.ip)) return res.status(429).type('html').send(loginPage('Bahut zyada koshish. 15 minute baad try karo.'));
-        const expected = process.env.DASHBOARD_PASSWORD || '';
-        if (expected && safeEqual(req.body.password || '', expected)) {
-            attempts.delete(req.ip);
-            issueSession(res);
-            return res.redirect('/');
+    app.post('/login', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
+        const bucket=loginBucket(req.ip);
+        try {
+            // Remove stale counters without retaining raw network identifiers.
+            await pool.query("DELETE FROM rb_private.login_attempts WHERE reset_at < now()-interval '1 day'");
+            if(await countAttempt(bucket)>5) {
+                await auditSecurityEvent('login_throttled');
+                return res.status(429).type('html').send(loginPage('Too many attempts. Try again in 15 minutes.'));
+            }
+            const expected=process.env.DASHBOARD_PASSWORD||'';
+            if(expected && safeEqual(req.body.password||'',expected)) {
+                await pool.query("DELETE FROM rb_private.login_attempts WHERE bucket=$1",[bucket]);
+                await auditSecurityEvent('login_success');
+                issueSession(res);
+                return res.redirect('/');
+            }
+            await auditSecurityEvent('login_failure');
+            return res.status(401).type('html').send(loginPage('Incorrect password.'));
+        } catch(err) {
+            console.error('[security] login protection unavailable:',err.code||'unknown');
+            return res.status(503).type('html').send(loginPage('Login temporarily unavailable. Try again shortly.'));
         }
-        return res.status(401).type('html').send(loginPage('Galat password.'));
     });
-    app.post('/logout', (req, res) => {
+    app.post('/logout', async (req, res) => {
+        if(hasSession(req)) await auditSecurityEvent('logout');
         res.append('Set-Cookie', cookieString(COOKIE, '', 0));
         res.redirect('/login');
     });
 }
 
-module.exports = { sign, safeEqual, parseCookies, cookieString, securityHeaders, requireAuth, mountAuthRoutes, secret };
+module.exports = { sign, safeEqual, parseCookies, cookieString, securityHeaders, requireAuth, mountAuthRoutes, secret, requireSameOriginForWrites, auditSecurityEvent };
