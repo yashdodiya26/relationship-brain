@@ -85,7 +85,7 @@ function switchTab(tabName) {
   if (activeView) activeView.classList.remove('hidden');
   if (activeNav) activeNav.classList.add('bg-white/10', 'text-white');
 
-  const titles = { overview: 'Dashboard Overview', gmail: 'Gmail Audit Log', whatsapp: 'WhatsApp Audit Log', clients: 'Clients Directory', tasks: 'Tasks & Schedule', access:'Access & Team' };
+  const titles = { overview: 'Overview', gmail: 'Gmail Audit Log', whatsapp: 'WhatsApp Audit Log', clients: 'Clients Directory', tasks: 'Tasks & Schedule', access:'Access & Team' };
   document.getElementById('page-title').textContent = titles[tabName] || 'Dashboard';
 
   if (tabName === 'overview') refreshAll();
@@ -117,6 +117,7 @@ async function loadSummary() {
     document.getElementById('stat-clients').textContent = data.clients ?? 0;
     document.getElementById('stat-messages').textContent = data.totalMessages ?? 0;
     document.getElementById('stat-pending').textContent = data.pending ?? 0;
+    document.getElementById('stat-overdue').textContent = Number(data.overdue) > 0 ? Number(data.overdue) + ' overdue' : 'No overdue tasks';
     document.getElementById('stat-meetings').textContent = data.upcomingMeetings ?? 0;
   } catch (err) { console.error(err); }
 }
@@ -150,6 +151,25 @@ async function loadMeetings() {
   } catch (err) { console.error(err); }
 }
 
+async function loadRecentClients() {
+  const target = document.getElementById('recent-clients');
+  try {
+    const res = await fetch('/api/clients',{cache:'no-store'});
+    if (!res.ok) throw Error('Client activity unavailable');
+    const clients = await res.json();
+    if (!Array.isArray(clients)) throw Error('Invalid response');
+    const recent = clients.filter(c => c.last_contact && Number.isFinite(Date.parse(c.last_contact))).sort((a,b)=>Date.parse(b.last_contact)-Date.parse(a.last_contact)).slice(0,6);
+    target.innerHTML = recent.length ? recent.map(c => {
+      const name=String(c.name || c.email || c.phone || 'Unknown client');
+      const initials=name.trim().split(/\s+/).slice(0,2).map(part=>part.charAt(0).toUpperCase()).join('') || '?';
+      const count=Number(c.message_count)||0;
+      return `<div class="activity-row"><div class="activity-identity"><span class="activity-avatar" aria-hidden="true">${escapeHtml(initials)}</span><div class="min-w-0"><div class="activity-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div><div class="activity-meta">${count} ${count===1?'message':'messages'}</div></div></div><time class="activity-time" datetime="${escapeHtml(c.last_contact)}" title="${escapeHtml(formatDateTime(c.last_contact))}">${escapeHtml(timeAgo(c.last_contact))}</time></div>`;
+    }).join('') : '<div class="empty-line">No client communications recorded yet.</div>';
+  } catch (_) {
+    target.innerHTML='<div class="empty-line">Could not load client activity. Use Refresh to try again.</div>';
+  }
+}
+
 async function loadClients() {
   try {
     const res = await fetch(`${API}/api/clients?t=${new Date().getTime()}`);
@@ -161,7 +181,7 @@ async function loadClients() {
         <td class="p-4 font-medium text-white">${escapeHtml(c.name || 'Unknown')}</td>
         <td class="p-4 text-appleGray">${escapeHtml(c.phone || '—')}</td>
         <td class="p-4 text-appleGray">${escapeHtml(c.email || '—')}</td>
-        <td class="p-4 text-appleGray">${timeAgo(c.created_at || c.last_contact)}</td>
+        <td class="p-4 text-appleGray">${timeAgo(c.last_contact || c.created_at)}</td>
       </tr>`).join('');
   } catch (err) { console.error(err); }
 }
@@ -193,7 +213,7 @@ async function syncGmail() {
       ? 'text-[10px] text-amber-400'
       : 'text-[10px] text-emerald-400';
 
-    await Promise.all([loadSummary(), loadConversations('gmail'), loadClients(), loadTasks(), loadGmailStatus()]);
+    await Promise.all([loadSummary(), loadConversations('gmail'), loadClients(), loadTasks(), loadGmailStatus(), loadRecentClients()]);
     if (activeGmailThread && currentTab === 'gmail') await selectGmailThread(activeGmailThread);
     if (data.pending && !data.errors && !data.busy && currentTab === 'gmail') {
       clearTimeout(gmailResumeTimer); gmailResumeTimer = setTimeout(syncGmail, 16000);
@@ -374,8 +394,6 @@ async function initWorkspace(){
     document.getElementById('role-caption').textContent=canManageConnections()?'Administration':'Workspace access';
     if(canManageConnections()){
       document.getElementById('admin-nav-group').classList.remove('hidden');
-      document.getElementById('overview-connect').classList.remove('hidden');
-      loadOverviewMailboxStatus();
     }else{
       document.getElementById('gmail-sync-button').classList.add('hidden');
     }
@@ -390,19 +408,6 @@ async function initWorkspace(){
     document.getElementById('role-caption').textContent='Refresh or sign in again';
     document.getElementById('gmail-sync-button').classList.add('hidden');
   }
-}
-async function loadOverviewMailboxStatus(){
-  if(!canManageConnections())return;
-  const el=document.getElementById('overview-gmail-status');
-  if(!el)return;
-  try{
-    const r=await fetch('/api/gmail/status',{cache:'no-store'});
-    if(!r.ok)throw Error();
-    const list=await r.json();
-    if(!Array.isArray(list))throw Error();
-    const active=list.filter(a=>a.status==='active').length;
-    el.textContent=list.length===0?'No mailbox connected':active+' active mailbox'+(active===1?'':'es')+(list.length-active?' · '+(list.length-active)+' needs attention':'');
-  }catch(_){el.textContent='Mailbox status unavailable';}
 }
 const accessElement=id=>document.getElementById(id);
 const accessStatus=msg=>{accessElement('access-status').textContent=msg};
@@ -474,10 +479,11 @@ function refreshAll() {
   loadSummary();
   loadTasks();
   loadMeetings();
-  if(canManageConnections())loadOverviewMailboxStatus();
+  if(currentTab==='overview')loadRecentClients();
   if(currentTab==='access'&&canManageTeam())loadAccessPanel();
 }
 
+document.getElementById('overview-date').textContent = new Date().toLocaleDateString('en-IN',{weekday:'long',day:'numeric',month:'long',year:'numeric',timeZone:'Asia/Kolkata'});
 initWorkspace();
 refreshAll();
 setInterval(refreshAll, 30000);
