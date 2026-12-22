@@ -1,0 +1,33 @@
+'use strict';
+
+const { searchMemory, canRead, MemoryInputError, SOURCE_SQL } = require('../services/businessMemory');
+const path = require('node:path');
+
+function mountBusinessMemory(app,pool) {
+    const enabled = ()=>process.env.BUSINESS_MEMORY_ENABLED==='true';
+    function gate(req,res,next) {
+        if(!enabled()) return res.status(404).json({error:'Not found'});
+        if(!canRead(req.workspace,pool.currentWorkspace())) return res.status(403).json({error:'Workspace administrator required'});
+        res.set('Cache-Control','private, no-store');
+        next();
+    }
+    app.get('/memory',gate,(req,res)=>res.sendFile(path.join(__dirname,'../dashboard/public/business-memory.html')));
+    app.post('/api/memory/search',gate,async(req,res)=>{
+        try {res.json(await searchMemory(pool,req.workspace,req.body));}
+        catch(err){
+            if(err instanceof MemoryInputError) return res.status(400).json({error:err.message});
+            return res.status(503).json({error:'Memory search unavailable.'});
+        }
+    });
+    app.get('/api/memory/sources/:id',gate,async(req,res)=>{
+        const id=Number(req.params.id);
+        if(!/^\d+$/.test(req.params.id)||!Number.isSafeInteger(id)||id<=0||id>2147483647)
+            return res.status(400).json({error:'Invalid source'});
+        try {
+            const {rows}=await pool.query(SOURCE_SQL,[req.workspace.id,id]);
+            if(rows.length!==1)return res.status(404).json({error:'Source not found'});
+            res.json({citation:'M'+id,...rows[0]});
+        }catch(_){res.status(503).json({error:'Source unavailable'});}
+    });
+}
+module.exports={mountBusinessMemory};
