@@ -120,17 +120,33 @@ function requireSameOriginForWrites(req,res,next) {
     if (['GET','HEAD','OPTIONS'].includes(req.method)) return next();
     const origin=req.get('origin');
     const site=req.get('sec-fetch-site');
-    if(site==='cross-site') return res.status(403).json({error:'Cross-origin request denied'});
+    const reject=(reason,message='Cross-origin request denied')=>{
+        // Log only a fixed reason code, never credentials, tokens or header values.
+        console.warn('[security] origin denied:',reason);
+        return res.status(403).json({error:message});
+    };
+    if(site==='cross-site') return reject('cross_site');
     if(origin) {
         try {
             const url=new URL(origin);
-            const httpsRequired=!!process.env.VERCEL || (process.env.PUBLIC_BASE_URL||'').startsWith('https://');
-            if(url.host===req.get('host') && (httpsRequired?url.protocol==='https:':['http:','https:'].includes(url.protocol))) return next();
-        } catch (_) {}
-        return res.status(403).json({error:'Cross-origin request denied'});
+            const configured=String(process.env.PUBLIC_BASE_URL||'').trim();
+            const httpsRequired=!!process.env.VERCEL || configured.startsWith('https://');
+            if(origin!==url.origin || (httpsRequired?url.protocol!=='https:':!['http:','https:'].includes(url.protocol))) return reject('invalid_origin');
+            // Vercel/proxies may rewrite the Host header. Match the exact, server-
+            // configured public origin when available rather than trusting forwarded headers.
+            if(configured) {
+                const canonical=new URL(configured);
+                if(!['http:','https:'].includes(canonical.protocol) || (httpsRequired && canonical.protocol!=='https:')) return reject('invalid_public_base');
+                if(url.origin===canonical.origin) return next();
+                return reject('origin_mismatch');
+            }
+            // Local/development fallback when no canonical public URL is configured.
+            if(url.host===req.get('host')) return next();
+        } catch (_) {return reject('malformed_origin');}
+        return reject('origin_mismatch');
     }
     if(site==='same-origin') return next();
-    return res.status(403).json({error:'Request origin required'});
+    return reject('missing_origin','Request origin required');
 }
 
 function loginPage(error) {
