@@ -4,6 +4,9 @@ let activeGmailThread = null;
 let gmailSelectionVersion = 0;
 let gmailResumeTimer = null;
 let currentTab = 'overview';
+let workspaceInfo = null;
+const canManageTeam=()=>workspaceInfo?.role==='owner'&&workspaceInfo.legacy===false;
+const canManageConnections=()=>['owner','admin'].includes(workspaceInfo?.role);
 let gmailAutoSyncTimer = null;
 
 function timeAgo(dateStr) {
@@ -67,9 +70,10 @@ function toggleSidebar() {
 }
 
 function switchTab(tabName) {
+  if (tabName==='access'&&!canManageTeam()) return;
   currentTab = tabName;
   if (gmailResumeTimer) { clearTimeout(gmailResumeTimer); gmailResumeTimer = null; }
-  ['overview', 'gmail', 'whatsapp', 'clients', 'tasks'].forEach(t => {
+  ['overview', 'gmail', 'whatsapp', 'clients', 'tasks', 'access'].forEach(t => {
     const view = document.getElementById(`view-${t}`);
     const nav = document.getElementById(`nav-${t}`);
     if (view) view.classList.add('hidden');
@@ -81,7 +85,7 @@ function switchTab(tabName) {
   if (activeView) activeView.classList.remove('hidden');
   if (activeNav) activeNav.classList.add('bg-white/10', 'text-white');
 
-  const titles = { overview: 'Dashboard Overview', gmail: 'Gmail Audit Log', whatsapp: 'WhatsApp Audit Log', clients: 'Clients Directory', tasks: 'Tasks & Schedule' };
+  const titles = { overview: 'Dashboard Overview', gmail: 'Gmail Audit Log', whatsapp: 'WhatsApp Audit Log', clients: 'Clients Directory', tasks: 'Tasks & Schedule', access:'Access & Team' };
   document.getElementById('page-title').textContent = titles[tabName] || 'Dashboard';
 
   if (tabName === 'overview') refreshAll();
@@ -92,19 +96,23 @@ function switchTab(tabName) {
   if (tabName === 'gmail') {
     loadConversations('gmail');
     loadGmailStatus();
-    syncGmail();
-    gmailAutoSyncTimer = setInterval(() => {
-      if (currentTab === 'gmail') syncGmail();
-    }, 5 * 60 * 1000);
+    if (canManageConnections()) {
+      syncGmail();
+      gmailAutoSyncTimer = setInterval(() => {
+        if (currentTab === 'gmail') syncGmail();
+      }, 5 * 60 * 1000);
+    }
   }
   if (tabName === 'whatsapp') loadConversations('whatsapp');
   if (tabName === 'clients') loadClients();
   if (tabName === 'tasks') loadTasks();
+  if (tabName === 'access') loadAccessPanel();
 }
 
 async function loadSummary() {
   try {
     const res = await fetch(`${API}/api/summary?t=${new Date().getTime()}`);
+    if(!res.ok) throw Error('Summary unavailable');
     const data = await res.json();
     document.getElementById('stat-clients').textContent = data.clients ?? 0;
     document.getElementById('stat-messages').textContent = data.totalMessages ?? 0;
@@ -352,11 +360,124 @@ async function selectGmailThread(thread) {
   } catch (_) {if(selection===gmailSelectionVersion)body.textContent='Could not load Gmail thread.';}
 }
 
+
+async function initWorkspace(){
+  try{
+    const r=await fetch('/api/workspace',{cache:'no-store'});
+    if(!r.ok)throw Error('Workspace unavailable');
+    workspaceInfo=await r.json();
+    const role=String(workspaceInfo.role||'member');
+    const roleName=role.charAt(0).toUpperCase()+role.slice(1);
+    document.getElementById('workspace-name').textContent=workspaceInfo.name||'Workspace';
+    document.getElementById('workspace-role').textContent=roleName+(workspaceInfo.legacy?' · legacy':'');
+    document.getElementById('role-label').textContent=roleName;
+    document.getElementById('role-caption').textContent=canManageConnections()?'Administration':'Workspace access';
+    if(canManageConnections()){
+      document.getElementById('admin-nav-group').classList.remove('hidden');
+      document.getElementById('overview-connect').classList.remove('hidden');
+      loadOverviewMailboxStatus();
+    }else{
+      document.getElementById('gmail-sync-button').classList.add('hidden');
+    }
+    if(canManageTeam()){
+      document.getElementById('overview-access').classList.remove('hidden');
+      loadAccessPanel();
+    }else{
+      document.getElementById('nav-access').classList.add('hidden');
+    }
+  }catch(_){
+    document.getElementById('workspace-role').textContent='Session unavailable';
+    document.getElementById('role-caption').textContent='Refresh or sign in again';
+    document.getElementById('gmail-sync-button').classList.add('hidden');
+  }
+}
+async function loadOverviewMailboxStatus(){
+  if(!canManageConnections())return;
+  const el=document.getElementById('overview-gmail-status');
+  if(!el)return;
+  try{
+    const r=await fetch('/api/gmail/status',{cache:'no-store'});
+    if(!r.ok)throw Error();
+    const list=await r.json();
+    if(!Array.isArray(list))throw Error();
+    const active=list.filter(a=>a.status==='active').length;
+    el.textContent=list.length===0?'No mailbox connected':active+' active mailbox'+(active===1?'':'es')+(list.length-active?' · '+(list.length-active)+' needs attention':'');
+  }catch(_){el.textContent='Mailbox status unavailable';}
+}
+const accessElement=id=>document.getElementById(id);
+const accessStatus=msg=>{accessElement('access-status').textContent=msg};
+function accessRow(target,values){
+  const row=document.createElement('tr');
+  for(const value of values){const td=document.createElement('td');td.textContent=value;row.append(td)}
+  target.append(row);return row;
+}
+async function loadAccessPanel(){
+  if(!canManageTeam())return;
+  const memberRows=accessElement('access-members'), inviteRows=accessElement('access-invitations');
+  try{
+    const r=await fetch('/api/workspace/team',{cache:'no-store'});
+    if(!r.ok)throw Error();
+    const d=await r.json();
+    if(!Array.isArray(d.members)||!Array.isArray(d.invitations))throw Error();
+    const active=d.invitations.filter(i=>!i.accepted_at&&Date.parse(i.expires_at)>Date.now());
+    accessElement('overview-members').textContent=String(d.members.length);
+    accessElement('overview-invitations').textContent=String(active.length);
+    memberRows.replaceChildren();inviteRows.replaceChildren();
+    if(!d.members.length)accessRow(memberRows,['No members','—']);
+    for(const m of d.members)accessRow(memberRows,[m.email||'Unavailable',m.role]);
+    if(!d.invitations.length)accessRow(inviteRows,['No invitations','—','—','—']);
+    for(const i of d.invitations){
+      const pending=!i.accepted_at&&Date.parse(i.expires_at)>Date.now();
+      const tr=accessRow(inviteRows,[i.email,i.role,i.accepted_at?'Accepted':pending?'Prepared':'Expired / cancelled']);
+      const td=document.createElement('td');
+      if(pending){
+        const b=document.createElement('button');b.className='action-button';b.textContent='Cancel';
+        b.addEventListener('click',async()=>{
+          if(!confirm('Cancel this prepared invitation?'))return;
+          b.disabled=true;
+          try{
+            const response=await fetch('/api/workspace/team/invitations/'+encodeURIComponent(i.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+            if(!response.ok)throw Error();
+            accessElement('access-code-container').classList.add('hidden');accessElement('access-code').value='';
+            accessStatus('Invitation cancelled.');await loadAccessPanel();
+          }catch(_){accessStatus('Could not cancel the invitation.');b.disabled=false;}
+        });td.append(b);
+      }else{td.textContent='—';}
+      tr.append(td);
+    }
+  }catch(_){
+    memberRows.replaceChildren();inviteRows.replaceChildren();
+    accessRow(memberRows,['Unable to load members','—']);accessRow(inviteRows,['Unable to load invitations','—','—','—']);
+    accessElement('overview-members').textContent='—';accessElement('overview-invitations').textContent='—';
+  }
+}
+accessElement('access-invite').addEventListener('submit',async e=>{
+  e.preventDefault();if(!canManageTeam())return;
+  const b=e.currentTarget.querySelector('button[type=submit]');
+  b.disabled=true;accessElement('access-code-container').classList.add('hidden');accessElement('access-code').value='';
+  try{
+    const r=await fetch('/api/workspace/team/invitations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:accessElement('access-email').value,role:accessElement('access-role').value})});
+    if(!r.ok){accessStatus(r.status===409?'An active invitation or member already exists.':'Could not prepare invitation.');return;}
+    const data=await r.json();
+    accessElement('access-code').value=data.code;
+    accessElement('access-code-container').classList.remove('hidden');accessElement('access-email').value='';
+    accessStatus('Invitation prepared. Access remains disabled.');await loadAccessPanel();
+  }catch(_){accessStatus('Could not prepare invitation.');}
+  finally{b.disabled=false;}
+});
+accessElement('access-copy').addEventListener('click',async()=>{
+  try{await navigator.clipboard.writeText(accessElement('access-code').value);accessStatus('Reference copied.');}
+  catch(_){accessElement('access-code').select();accessStatus('Select and copy the reference.');}
+});
+
 function refreshAll() {
   loadSummary();
   loadTasks();
   loadMeetings();
+  if(canManageConnections())loadOverviewMailboxStatus();
+  if(currentTab==='access'&&canManageTeam())loadAccessPanel();
 }
 
+initWorkspace();
 refreshAll();
 setInterval(refreshAll, 30000);
