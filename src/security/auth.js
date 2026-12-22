@@ -163,7 +163,89 @@ button{background:#1a73e8;color:#fff;border:0;border-radius:6px;cursor:pointer}.
 <button type="submit">Login</button>${error ? `<div class="err">${error}</div>` : ''}</form></body></html>`;
 }
 
+
+function recoveryPage(res,title,body,script) {
+    const nonce=crypto.randomBytes(18).toString('base64');
+    res.setHeader('Content-Security-Policy',`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
+    return res.type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | Relationship Brain</title><style nonce="${nonce}">body{font:16px system-ui;background:#f4f5f7;margin:0;min-height:100vh;display:grid;place-items:center}main{background:#fff;padding:28px;border-radius:12px;width:min(380px,84vw);box-shadow:0 2px 12px #0001}h1{font-size:24px;margin:0 0 16px}label{display:block;margin:12px 0}input,button{box-sizing:border-box;width:100%;padding:10px;font:inherit;margin-top:6px}button{background:#1a73e8;color:#fff;border:0;border-radius:6px;cursor:pointer}button:disabled{opacity:.6}a{color:#1a73e8}#status{line-height:1.5}</style></head><body><main><h1>${title}</h1>${body}</main>${script?`<script nonce="${nonce}">${script}</script>`:''}</body></html>`);
+}
+
+const FORGOT_FORM='<form method="post" action="/employee/forgot-password"><label>Email<input type="email" name="email" autocomplete="email" required maxlength="254"></label><button>Send password reset email</button></form><p><a href="/employee/login">Back to sign in</a></p>';
+const RESET_FORM='<p id="status" role="status">Open a valid password setup or reset email link to continue.</p><form id="reset" hidden><label>New password<input type="password" id="password" required minlength="12" maxlength="72" autocomplete="new-password"></label><label>Confirm password<input type="password" id="confirm" required minlength="12" maxlength="72" autocomplete="new-password"></label><button>Set password</button></form><p><a href="/employee/forgot-password">Request a new link</a> · <a href="/employee/login">Sign in</a></p>';
+// Access token arrives in the URL fragment, never in a request URL. Keep it only in page memory,
+// remove the fragment immediately, and do not persist the refresh token or create an app session.
+const RESET_SCRIPT=`(()=>{
+    const p=new URLSearchParams(location.hash.slice(1));
+    let token=p.get('access_token');
+    const type=p.get('type');
+    history.replaceState(null,'',location.pathname);
+    const form=document.getElementById('reset');
+    const status=document.getElementById('status');
+    if(!token||!['recovery','invite'].includes(type)) {token=null;return;}
+    form.hidden=false;status.textContent='Choose a new password (at least 12 characters).';
+    form.addEventListener('submit',async e=>{
+        e.preventDefault();
+        const password=document.getElementById('password');
+        const confirm=document.getElementById('confirm');
+        const button=form.querySelector('button');
+        if(password.value!==confirm.value){status.textContent='Passwords do not match.';return;}
+        if(!token)return;
+        button.disabled=true;status.textContent='Setting password…';
+        try{
+            const response=await fetch('/employee/set-password',{method:'POST',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify({password:password.value})});
+            if(response.ok){token=null;password.value='';confirm.value='';form.hidden=true;status.textContent='Password set successfully. You can now sign in.';return;}
+            if(response.status===401||response.status===403){token=null;password.value='';confirm.value='';form.hidden=true;status.textContent='This link is invalid or expired. Request a new link.';return;}
+            status.textContent=response.status===400?'Use a password with at least 12 characters, no more than 72 UTF-8 bytes, and follow your account password requirements.':'Unable to set password right now. Try again or request a new link.';
+        }catch(_){status.textContent='Connection failed. Try again.';}
+        finally{button.disabled=false;}
+    });
+})();`;
+
+function mountRecoveryRoutes(app,express) {
+    const form=express.urlencoded({extended:false,limit:'2kb'});
+    const json=express.json({limit:'2kb'});
+    app.get('/employee/forgot-password',(req,res)=>employeeConfig()?recoveryPage(res,'Reset your password',FORGOT_FORM):res.sendStatus(404));
+    app.post('/employee/forgot-password',form,async(req,res)=>{
+        const cfg=employeeConfig();if(!cfg)return res.sendStatus(404);
+        const email=String(req.body?.email||'').trim().toLowerCase();
+        // Generic response for unknown addresses, throttle and provider errors prevents account enumeration.
+        const sent='<p>If this address is eligible, you will receive a password reset email. Check your inbox and spam folder. If no email arrives, wait before trying again.</p><p><a href="/employee/login">Back to sign in</a></p>';
+        if(email.length>254||!/^\S+@\S+\.\S+$/.test(email))return res.status(400).type('text').send('Enter a valid email address.');
+        try{
+            if(await countAttempt(sign('recovery-ip:'+String(req.ip||'unknown')))>3||await countAttempt(sign('recovery-email:'+email))>3)return recoveryPage(res,'Check your email',sent);
+            const base=new URL(process.env.PUBLIC_BASE_URL||'');
+            if(base.protocol!=='https:')return res.sendStatus(503);
+            const redirect=new URL('/employee/set-password',base.origin);
+            const url=new URL(cfg.base+'/auth/v1/recover');
+            url.searchParams.set('redirect_to',redirect.href);
+            const response=await fetch(url,{method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},body:JSON.stringify({email}),signal:AbortSignal.timeout(8000)});
+            if(!response.ok)console.warn('[recovery] email request failed:',response.status);
+        }catch(_){console.warn('[recovery] email request unavailable');}
+        return recoveryPage(res,'Check your email',sent);
+    });
+    app.get('/employee/set-password',(req,res)=>employeeConfig()?recoveryPage(res,'Set your password',RESET_FORM,RESET_SCRIPT):res.sendStatus(404));
+    app.post('/employee/set-password',json,async(req,res)=>{
+        const cfg=employeeConfig();if(!cfg)return res.sendStatus(404);
+        const token=(req.get('authorization')||'').match(/^Bearer ([A-Za-z0-9._-]{1,8192})$/)?.[1];
+        const password=req.body?.password;
+        if(typeof password!=='string'||password.length<12||Buffer.byteLength(password,'utf8')>72)return res.sendStatus(400);
+        if(!token)return res.sendStatus(401);
+        try{
+            if(await countAttempt(sign('recovery-update:'+String(req.ip||'unknown')))>5)return res.sendStatus(429);
+            if(!await verifiedMembership(token))return res.sendStatus(403);
+            const response=await fetch(cfg.base+'/auth/v1/user',{method:'PUT',headers:{apikey:cfg.key,Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({password}),signal:AbortSignal.timeout(8000)});
+            if(!response.ok){
+                console.warn('[recovery] password update failed:',response.status);
+                return res.sendStatus([401,403].includes(response.status)?401:[400,422].includes(response.status)?400:503);
+            }
+            // Do not issue a dashboard cookie from a recovery token. The user must sign in.
+            return res.json({ok:true});
+        }catch(_){console.warn('[recovery] password update unavailable');return res.sendStatus(503);}
+    });
+}
+
 function mountAuthRoutes(app, express) {
+    mountRecoveryRoutes(app,express);
     require('./onboarding').mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBucket});
     app.get('/healthz', (req, res) => res.json({ ok: true }));
     app.get('/login', (req, res) => res.type('html').send(loginPage('')));
@@ -194,7 +276,7 @@ function mountAuthRoutes(app, express) {
     // Disabled by default; requires explicit configuration and a verified membership.
     app.get('/employee/login',(req,res)=>{
         if(!employeeConfig())return res.sendStatus(404);
-        res.type('html').send('<!doctype html><html><meta charset="utf-8"><title>Employee login</title><body><h1>Relationship Brain employee login</h1><form method="post"><label>Email <input type="email" name="email" required autocomplete="username"></label><label>Password <input type="password" name="password" required autocomplete="current-password"></label><button>Sign in</button></form></body></html>');
+        res.type('html').send('<!doctype html><html><meta charset="utf-8"><title>Employee login</title><body><h1>Relationship Brain employee login</h1><form method="post"><label>Email <input type="email" name="email" required autocomplete="username"></label><label>Password <input type="password" name="password" required autocomplete="current-password"></label><button>Sign in</button></form><p><a href="/employee/forgot-password">Forgot or set password?</a></p></body></html>');
     });
     app.post('/employee/login',express.urlencoded({extended:false,limit:'4kb'}),async(req,res)=>{
         const cfg=employeeConfig();
@@ -206,7 +288,7 @@ function mountAuthRoutes(app, express) {
                 body:JSON.stringify({email:String(req.body.email||''),password:String(req.body.password||'')}),
                 signal:AbortSignal.timeout(6000)
             });
-            if(!response.ok)return res.status(401).send('Sign-in failed.');
+            if(!response.ok)return res.status(401).type('html').send('Sign-in failed. <a href="/employee/login">Try again</a> or <a href="/employee/forgot-password">set/reset your password</a>.');
             const data=await response.json();
             const workspace=await verifiedMembership(data.access_token);
             if(!workspace)return res.status(403).send('No verified workspace membership.');
