@@ -44,7 +44,7 @@ function emailPreviewDocument(html) {
       if (attr.name.toLowerCase()==='href') el.removeAttribute(attr.name);
     }
   });
-  const policy = doc.createElement('meta');
+  const policy = document.createElement('meta');
   policy.httpEquiv='Content-Security-Policy';
   policy.content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none';";
   return '<!doctype html><html><head>'+policy.outerHTML+'</head><body>'+template.innerHTML+'</body></html>';
@@ -323,6 +323,7 @@ async function selectGmailThread(thread) {
   head.textContent=thread.subject||'(No subject)';body.textContent='Loading thread...';
   try {
     const res=await fetch('/api/gmail/threads/'+encodeURIComponent(thread.thread_id)+'?account='+encodeURIComponent(thread.email_account_id??'legacy'));
+    if(res.status===401) {window.location.assign('/login');return;}
     if(!res.ok) throw Error('Thread unavailable');
     const messages=await res.json();
     if(selection!==gmailSelectionVersion)return;
@@ -336,7 +337,8 @@ async function selectGmailThread(thread) {
       article.append(info);
       if(m.html_body) {
         const frame=document.createElement('iframe');frame.title='Email content (remote images blocked)';frame.className='w-full h-[520px] border-0 rounded-lg bg-white';
-        frame.setAttribute('sandbox','');frame.referrerPolicy='no-referrer';frame.loading='lazy';frame.srcdoc=emailPreviewDocument(m.html_body);article.append(frame);
+        frame.setAttribute('sandbox','');frame.referrerPolicy='no-referrer';frame.loading='lazy';try { frame.srcdoc=emailPreviewDocument(m.html_body);article.append(frame); }
+        catch (_) {const text=document.createElement('div');text.className='whitespace-pre-wrap break-words';text.textContent=m.raw_text||'HTML preview unavailable';article.append(text);}
       } else {const text=document.createElement('div');text.className='whitespace-pre-wrap break-words';text.textContent=m.raw_text||'No text content available';article.append(text);}
       for(const [index,file] of (metadata.attachments||[]).entries()) {
         const link=document.createElement('a');link.className='block mt-3 text-blue-300 truncate';link.textContent='Attachment: '+file.filename+' ('+Math.ceil(file.size/1024)+' KB)';
