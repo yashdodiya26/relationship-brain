@@ -1,6 +1,7 @@
 // Minimal, dependency-free login for the dashboard: one shared password -> signed, expiring session cookie.
 const crypto = require('crypto');
 const pool = require('../db/pool');
+const { canUseTenantRole, selectTenantMembership } = require('./workspaceAccess');
 
 const COOKIE = 'rb_session';
 const EMPLOYEE_COOKIE = 'rb_employee_access';
@@ -84,14 +85,14 @@ async function verifiedMembership(token) {
         'SELECT o.id,o.name,m.role FROM rb_private.organization_members m JOIN public.organizations o ON o.id=m.organization_id WHERE m.identity_issuer=$1 AND m.identity_subject=$2',
         [cfg.issuer,user.id]);
     // Until workspace selection is implemented, ambiguous or absent membership is denied.
-    return rows.length===1 ? {...rows[0],legacy:false} : null;
+    return selectTenantMembership(rows);
 }
 async function requireAuth(req,res,next) {
     if(PUBLIC_PATHS.has(req.path)) return next();
     try {
         const employeeToken=parseCookies(req)[EMPLOYEE_COOKIE];
         const workspace=employeeToken ? await verifiedMembership(employeeToken) : hasSession(req) ? await pool.defaultWorkspace() : null;
-        if(workspace) {
+        if(workspace && canUseTenantRole(workspace)) {
             req.workspace=workspace;
             return pool.runInWorkspace(workspace,next);
         }
@@ -291,7 +292,7 @@ function mountAuthRoutes(app, express) {
             if(!response.ok)return res.status(401).type('html').send('Sign-in failed. <a href="/employee/login">Try again</a> or <a href="/employee/forgot-password">set/reset your password</a>.');
             const data=await response.json();
             const workspace=await verifiedMembership(data.access_token);
-            if(!workspace)return res.status(403).send('No verified workspace membership.');
+            if(!workspace)return res.status(403).send('Workspace access is not enabled for this membership.');
             const ttl=Math.min(3600,Number(data.expires_in)||0)*1000;
             if(ttl<=0)return res.sendStatus(401);
             await pool.systemQuery("DELETE FROM rb_private.login_attempts WHERE bucket=$1",[loginBucket(req.ip)]);
