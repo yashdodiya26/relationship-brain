@@ -178,7 +178,7 @@ async function loadClients() {
     if (!container) return;
     container.innerHTML = clients.length === 0 ? '<tr><td colspan="4" class="p-4 text-center text-appleGray">No clients found.</td></tr>' : clients.map(c => `
       <tr class="hover:bg-white/5 transition-all">
-        <td class="p-4 font-medium text-white"><a href="/customer.html?id=${encodeURIComponent(String(c.id))}" class="hover:underline" style="color:var(--accent)">${escapeHtml(c.name || 'Unknown')}</a></td>
+        <td class="p-4 font-medium text-white">${canManageConnections() ? `<a href="/customer.html?id=${encodeURIComponent(String(c.id))}" class="hover:underline" style="color:var(--accent)">${escapeHtml(c.name || 'Unknown')}</a>` : escapeHtml(c.name || 'Unknown')}</td>
         <td class="p-4 text-appleGray">${escapeHtml(c.phone || '—')}</td>
         <td class="p-4 text-appleGray">${escapeHtml(c.email || '—')}</td>
         <td class="p-4 text-appleGray">${timeAgo(c.last_contact || c.created_at)}</td>
@@ -394,6 +394,8 @@ async function initWorkspace(){
     document.getElementById('role-caption').textContent=canManageConnections()?'Administration':'Workspace access';
     if(canManageConnections()){
       document.getElementById('admin-nav-group').classList.remove('hidden');
+      document.getElementById('nav-command-center')?.classList.remove('hidden');
+      if(workspaceInfo.whatsappImportEnabled===true) document.getElementById('nav-wa-import')?.classList.remove('hidden');
       if(workspaceInfo.memoryEnabled===true) document.getElementById('nav-memory')?.classList.remove('hidden');
     }else{
       document.getElementById('gmail-sync-button').classList.add('hidden');
@@ -434,7 +436,7 @@ async function loadAccessPanel(){
     if(!d.invitations.length)accessRow(inviteRows,['No invitations','—','—','—']);
     for(const i of d.invitations){
       const pending=!i.accepted_at&&Date.parse(i.expires_at)>Date.now();
-      const tr=accessRow(inviteRows,[i.email,i.role,i.accepted_at?'Accepted':pending?'Prepared':'Expired / cancelled']);
+      const tr=accessRow(inviteRows,[i.email,i.role,i.accepted_at?'Accepted':pending?'Unused':'Expired / cancelled']);
       const td=document.createElement('td');
       if(pending){
         const b=document.createElement('button');b.className='action-button';b.textContent='Cancel';
@@ -465,15 +467,16 @@ accessElement('access-invite').addEventListener('submit',async e=>{
     const r=await fetch('/api/workspace/team/invitations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:accessElement('access-email').value,role:accessElement('access-role').value})});
     if(!r.ok){accessStatus(r.status===409?'An active invitation or member already exists.':'Could not prepare invitation.');return;}
     const data=await r.json();
-    accessElement('access-code').value=data.code;
-    accessElement('access-code-container').classList.remove('hidden');accessElement('access-email').value='';
-    accessStatus('Invitation prepared. Access remains disabled.');await loadAccessPanel();
+    accessElement('access-code').value=data.inviteLink||'';
+    if(data.inviteLink)accessElement('access-code-container').classList.remove('hidden');
+    accessElement('access-email').value='';
+    accessStatus(data.enrollmentEnabled?'Link ready. Recipient must accept using their verified email account.':'Draft saved. No access granted or redeemable link created.');await loadAccessPanel();
   }catch(_){accessStatus('Could not prepare invitation.');}
   finally{b.disabled=false;}
 });
 accessElement('access-copy').addEventListener('click',async()=>{
-  try{await navigator.clipboard.writeText(accessElement('access-code').value);accessStatus('Reference copied.');}
-  catch(_){accessElement('access-code').select();accessStatus('Select and copy the reference.');}
+  try{await navigator.clipboard.writeText(accessElement('access-code').value);accessStatus('Invitation link copied.');}
+  catch(_){accessElement('access-code').select();accessStatus('Select and copy the invitation link.');}
 });
 
 function refreshAll() {

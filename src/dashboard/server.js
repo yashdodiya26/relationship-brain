@@ -48,7 +48,8 @@ app.use(requireAuth);               // everything below needs a valid session
 app.use(express.json({ limit: '50kb' }));
 require('../routes/businessMemory').mountBusinessMemory(app,pool);
 require('../routes/actionSignals').mountActionSignals(app,pool);
-app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy,memoryEnabled:process.env.BUSINESS_MEMORY_ENABLED==='true'}));
+require('../routes/whatsappChatImport').mountChatImport(app,pool);
+app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy,memoryEnabled:process.env.BUSINESS_MEMORY_ENABLED==='true',whatsappImportEnabled:process.env.WHATSAPP_CHAT_IMPORT_ENABLED==='true'}));
 require('../security/onboarding').mountInviteRoutes(app);
 app.use((req,res,next)=>{
     const restricted=req.path.startsWith('/connect')||req.path==='/oauth2callback'||req.path==='/api/sync/gmail';
@@ -88,6 +89,10 @@ app.post('/api/sync/gmail', async (req, res) => {
 });
 
 app.use(createConnectRouter());
+app.use((req,res,next)=>{
+    if(['/command-center.html','/customer.html'].includes(req.path) && !['owner','admin'].includes(req.workspace?.role)) return res.sendStatus(403);
+    next();
+});
 app.use(express.static(path.join(__dirname, 'public')));
 require('../services/customer360').mountCustomer360(app, pool);
 

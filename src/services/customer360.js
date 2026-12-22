@@ -28,7 +28,7 @@ function parseOptions(clientId, query = {}) {
 
 async function loadCustomer360(pool, workspace, clientId, query) {
     // No fallback to the default organization: require the authenticated request context.
-    if (!workspace?.id || pool.currentWorkspace()?.id !== workspace.id) {
+    if (!workspace?.id || !['owner','admin'].includes(workspace.role) || pool.currentWorkspace()?.id !== workspace.id || pool.currentWorkspace()?.role !== workspace.role) {
         throw new Customer360Error(403, 'Workspace required');
     }
     const { id, limit, before, channel } = parseOptions(clientId, query);
