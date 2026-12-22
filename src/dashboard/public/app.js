@@ -434,7 +434,7 @@ async function loadAccessPanel(){
     if(!d.invitations.length)accessRow(inviteRows,['No invitations','—','—','—']);
     for(const i of d.invitations){
       const pending=!i.accepted_at&&Date.parse(i.expires_at)>Date.now();
-      const tr=accessRow(inviteRows,[i.email,i.role,i.accepted_at?'Accepted':pending?'Prepared':'Expired / cancelled']);
+      const tr=accessRow(inviteRows,[i.email,i.role,i.accepted_at?'Accepted':pending?'Unused':'Expired / cancelled']);
       const td=document.createElement('td');
       if(pending){
         const b=document.createElement('button');b.className='action-button';b.textContent='Cancel';
@@ -465,15 +465,16 @@ accessElement('access-invite').addEventListener('submit',async e=>{
     const r=await fetch('/api/workspace/team/invitations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:accessElement('access-email').value,role:accessElement('access-role').value})});
     if(!r.ok){accessStatus(r.status===409?'An active invitation or member already exists.':'Could not prepare invitation.');return;}
     const data=await r.json();
-    accessElement('access-code').value=data.code;
-    accessElement('access-code-container').classList.remove('hidden');accessElement('access-email').value='';
-    accessStatus('Invitation prepared. Access remains disabled.');await loadAccessPanel();
+    accessElement('access-code').value=data.inviteLink||'';
+    if(data.inviteLink)accessElement('access-code-container').classList.remove('hidden');
+    accessElement('access-email').value='';
+    accessStatus(data.enrollmentEnabled?'Link ready. Recipient must accept using their verified email account.':'Draft saved. No access granted or redeemable link created.');await loadAccessPanel();
   }catch(_){accessStatus('Could not prepare invitation.');}
   finally{b.disabled=false;}
 });
 accessElement('access-copy').addEventListener('click',async()=>{
-  try{await navigator.clipboard.writeText(accessElement('access-code').value);accessStatus('Reference copied.');}
-  catch(_){accessElement('access-code').select();accessStatus('Select and copy the reference.');}
+  try{await navigator.clipboard.writeText(accessElement('access-code').value);accessStatus('Invitation link copied.');}
+  catch(_){accessElement('access-code').select();accessStatus('Select and copy the invitation link.');}
 });
 
 function refreshAll() {
