@@ -14,7 +14,9 @@ async function getLastSyncTimestamp(accountId) {
         ? await pool.query(`SELECT MAX(message_ts) AS last_ts FROM messages WHERE channel = 'gmail' AND email_account_id = $1`, [accountId])
         : await pool.query(`SELECT MAX(message_ts) AS last_ts FROM messages WHERE channel = 'gmail' AND email_account_id IS NULL`);
     const lastTs = res.rows[0].last_ts;
-    return lastTs ? Math.floor(new Date(lastTs).getTime() / 1000) : null;
+    // Re-fetch a short overlap so messages arriving close together are not skipped.
+    // external_id uniqueness makes the overlap safe to process more than once.
+    return lastTs ? Math.max(0, Math.floor(new Date(lastTs).getTime() / 1000) - 300) : null;
 }
 
 async function processMessages(messages, accountId) {
@@ -27,8 +29,8 @@ async function processMessages(messages, accountId) {
         // Log ids/intent only - never message content or customer data.
         console.log(`[ingest] msg ${msg.externalId} -> ${classification.intent}`);
 
-        const columns = ['client_id', 'channel', 'direction', 'external_id', 'raw_text', 'subject', 'classified', 'message_ts', 'sender_email'];
-        const values = [client.id, msg.channel, msg.direction, msg.externalId, msg.rawText, msg.subject, classification, msg.messageTs, msg.fromEmail];
+        const columns = ['client_id', 'channel', 'direction', 'external_id', 'raw_text', 'html_body', 'subject', 'classified', 'message_ts', 'sender_email'];
+        const values = [client.id, msg.channel, msg.direction, msg.externalId, msg.rawText, msg.htmlBody || null, msg.subject, classification, msg.messageTs, msg.fromEmail];
         if (accountId) { columns.push('email_account_id'); values.push(accountId); }
 
         const placeholders = values.map((_, i) => `$${i + 1}`).join(', ');
@@ -62,6 +64,8 @@ async function syncOne(accountId, authClient) {
 }
 
 async function runGmailSync() {
+    // Safe additive schema upgrade for existing Supabase deployments.
+    await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS html_body TEXT');
     let accounts = [];
     const result = { accountsProcessed: 0, fetched: 0, imported: 0, errors: 0 };
     try {
