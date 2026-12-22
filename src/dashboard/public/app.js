@@ -124,6 +124,43 @@ async function loadClients() {
   } catch (err) { console.error(err); }
 }
 
+async function syncGmail() {
+  const button = document.getElementById('gmail-sync-button');
+  const status = document.getElementById('gmail-sync-status');
+  if (!button || !status || button.disabled) return;
+
+  button.disabled = true;
+  button.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1.5"></i> Syncing...';
+  status.textContent = 'Connecting to Gmail...';
+  status.className = 'text-[10px] text-appleGray';
+
+  try {
+    const res = await fetch(`${API}/api/sync/gmail`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Gmail sync failed.');
+
+    status.textContent = data.errors
+      ? `Imported ${data.imported || 0}; ${data.errors} account error(s)`
+      : `Done — ${data.imported || 0} new email(s) imported`;
+    status.className = data.errors
+      ? 'text-[10px] text-amber-400'
+      : 'text-[10px] text-emerald-400';
+
+    await Promise.all([loadSummary(), loadConversations('gmail'), loadClients(), loadTasks()]);
+  } catch (err) {
+    status.textContent = err.message || 'Gmail sync failed.';
+    status.className = 'text-[10px] text-red-400';
+  } finally {
+    button.disabled = false;
+    button.innerHTML = '<i class="fa-solid fa-arrows-rotate mr-1.5"></i> Sync Gmail';
+  }
+}
+
 async function loadConversations(channel) {
   const containerId = channel === 'gmail' ? 'gmail-conversations-list' : 'whatsapp-conversations-list';
   const container = document.getElementById(containerId);
