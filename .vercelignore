@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+token.json
+auth_info*/
+*.save
+*.log
+whatsapp.mjs
