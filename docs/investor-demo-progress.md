@@ -1,12 +1,13 @@
-# Investor demo integration — Round 2
-- Customer 360 and timeline; actual scoped reads.
-- Command Center: workspace metrics and rule-based action signals.
-- Commitment candidates and imported Gmail follow-up signals; not confirmed promises.
-- Evidence keyword retrieval, private Ollama generated-answer preview (off by default; private endpoint and authorized workspace only).
+# Investor demo integration — Round 3
+- Customer 360: actual profile/timeline, admin/owner only.
+- Command Center: actual API metrics and relationship explorer.
+- Business Memory: ranked evidence search, citations; guarded private Ollama answer preview off by default.
 - Knowledge Brain: browser-local text/Markdown/CSV search with line citations; no persistent RAG.
-- WhatsApp chat import: bounded one-to-one text export, review and manual customer/sender mapping, scoped insert, off by default. No live Meta onboarding.
-- Secure manual invite links: verified existing Supabase accounts, admin roles only, single-use 24h links, off by default. Staff assignment isolation is not verified; never enable unscoped employee access.
-- Existing Meta webhook stage stays separate; no live integration.
-- Staging DB, end-to-end browser, true private inference and complete regression tests required before release. No production config/migrations/deployment changed.
-
-Round 2 catalog-only audit confirmed expected schema columns and WhatsApp insert grants/indexes. No actual insert/query integration was executed. New Customer 360 and Command Center access restricted to owner/admin until the existing rb_app_staff role routing is fixed and tested.
+- Commitment and Sales request intelligence: deterministic rule-based candidates from imported records, not confirmed commitments or forecasts.
+- WhatsApp chat import: bounded text export, explicit sender/customer mapping and tenant-scoped write feature gated off; actual insert not tested.
+- Official Meta webhook helpers and tests: unmounted; real signup/connect still pending.
+- Secure manual invitations: verified existing account, admin-only, 24-hour token, off by default.
+- Staff access: deny manager/employee/unknown until valid staff identity mapping and assigned-client role enforcement are implemented. Owner/admin retained.
+- Standalone synthetic demo runner: `node scripts/investor-demo.js`; strictly loopback; no DB, credentials or live AI. All records labeled fictitious.
+- Supabase schema metadata verified (not customer rows or actual inserts/queries). Existing global unique indexes noted; imported ID namespaces include tenant/client.
+- Run focused checks: `node scripts/verify-investor-demo.js`. Live provider, DB integration, real Ollama, full regression and browser testing remain release gates. Preview build may auto-deploy from git; no production configuration/modification performed.

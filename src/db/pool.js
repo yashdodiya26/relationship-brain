@@ -1,6 +1,7 @@
 require('dotenv').config();
 const { Pool } = require('pg');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { requireTenantRole } = require('../security/workspaceAccess');
 
 const url = process.env.DATABASE_URL || '';
 const isServerless = !!process.env.VERCEL;
@@ -22,7 +23,6 @@ pool.on('error', (err) => console.error('[db] idle client error:', err.message))
 // Request context is populated only by server-side authentication, never client input.
 // Each data query uses a transaction-local role and workspace so pool reuse cannot leak scope.
 const workspaceContext = new AsyncLocalStorage();
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 async function systemQuery(sql, params) { return pool.query(sql, params); }
 async function systemTransaction(fn) {
     const client=await pool.connect();
@@ -37,12 +37,12 @@ async function defaultWorkspace() {
     return {id:rows[0].id,name:rows[0].name,role:'owner',legacy:true};
 }
 function runInWorkspace(workspace,fn) {
-    if(!workspace || !UUID.test(workspace.id)) throw new Error('Invalid workspace scope');
+    requireTenantRole(workspace);
     return workspaceContext.run(Object.freeze({...workspace}),fn);
 }
 function currentWorkspace(){return workspaceContext.getStore();}
 async function query(sql,params) {
-    const workspace=currentWorkspace() || await defaultWorkspace();
+    const workspace=requireTenantRole(currentWorkspace() || await defaultWorkspace());
     const client=await pool.connect();
     let discard=false;
     try {

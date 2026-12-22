@@ -1,0 +1,7 @@
+# Staff data-access release gate
+
+The existing request pool assigns rb_app_tenant for every organization data query. That role has organization-wide access, not staff customer assignments. This patch intentionally blocks manager, employee and unknown roles before issuing/accepting employee sessions and again before entering/querying the tenant pool. Verified owner/admin membership and the legacy default workspace owner are preserved.
+
+Catalog inspection (read-only) found a separate rb_app_staff role with row-level policies. It requires transaction-local rb.organization_id and rb.staff_id settings, a matching non-revoked manager/employee row in rb_private.staff_members, and a non-revoked matching row in rb_private.staff_client_assignments. The current application authentication resolves only rb_private.organization_members and does not map the authenticated identity to a verified staff ID. Do not use a browser-supplied staff ID.
+
+Before enabling staff accounts: map role and staff identity server-side, select rb_app_staff for staff requests, set both transaction-local settings, audit all route and privileged system-query permissions, and test revoked assignments/sessions, missing staff identifiers, cross-tenant access, and pooled connection reuse in staging. The staff role lacks read access to email_accounts and organizations; adapt staff-specific views rather than broadening grants. No database schema or production settings are changed by this release gate.
