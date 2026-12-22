@@ -394,6 +394,7 @@ async function initWorkspace(){
     document.getElementById('role-caption').textContent=canManageConnections()?'Administration':'Workspace access';
     if(canManageConnections()){
       document.getElementById('admin-nav-group').classList.remove('hidden');
+      if(workspaceInfo.whatsappImportEnabled===true) document.getElementById('nav-wa-import')?.classList.remove('hidden');
       if(workspaceInfo.memoryEnabled===true) document.getElementById('nav-memory')?.classList.remove('hidden');
     }else{
       document.getElementById('gmail-sync-button').classList.add('hidden');
