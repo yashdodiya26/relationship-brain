@@ -4,6 +4,8 @@ const cors = require('cors');
 const path = require('path');
 const pool = require('../db/pool');
 const { runGmailSync } = require('../services/ingest');
+const { getAuthClientForAccount } = require('../gmail/accounts');
+const { fetchGmailAttachment } = require('../gmail/fetchMessages');
 const { securityHeaders, requireAuth, mountAuthRoutes, secret, safeEqual } = require('../security/auth');
 const { createConnectRouter } = require('../routes/connect');
 
@@ -33,8 +35,8 @@ app.get('/api/cron/sync', async (req, res) => {
         return res.status(401).json({ error: 'Unauthorized' });
     }
     try {
-        await runGmailSync();
-        res.json({ ok: true });
+        const result = await runGmailSync();
+        res.status(result.errors ? 502 : 200).json({ ok: result.errors === 0, ...result });
     } catch (err) {
         console.error('[cron] sync failed:', err.message);
         res.status(500).json({ error: 'Sync failed' });
@@ -49,7 +51,9 @@ let manualSyncInFlight = null;
 let manualSyncLastStartedAt = 0;
 app.post('/api/sync/gmail', async (req, res) => {
     const origin = req.get('origin');
-    if (!origin || new URL(origin).host !== req.get('host')) {
+    let sameOrigin = false;
+    try { sameOrigin = !!origin && new URL(origin).host === req.get('host'); } catch (_) {}
+    if (!sameOrigin) {
         return res.status(403).json({ error: 'Request origin not allowed.' });
     }
     if (manualSyncInFlight) return res.status(409).json({ error: 'Gmail sync is already running.' });
@@ -72,6 +76,51 @@ app.post('/api/sync/gmail', async (req, res) => {
 
 app.use(createConnectRouter());
 app.use(express.static(path.join(__dirname, 'public')));
+
+// Gmail-specific routes, all behind the existing dashboard login.
+app.get('/api/gmail/status', async (req,res) => {
+    try {
+        const {rows}=await pool.query("SELECT id,email,status,last_sync_at,sync_error,COALESCE(sync_state->>'pageToken','')<>'' AS pending,COALESCE(sync_lease_until>now(),false) AS busy FROM email_accounts WHERE provider='gmail' ORDER BY id");
+        res.json(rows);
+    } catch (_) {res.status(500).json({error:'Could not load Gmail status'});}
+});
+
+app.get('/api/gmail/threads', async (req,res) => {
+    try {
+        const {rows}=await pool.query(
+            "SELECT email_account_id, COALESCE(gmail_thread_id,'legacy:'||id::text) AS thread_id, (array_agg(subject ORDER BY message_ts DESC NULLS LAST,id DESC))[1] AS subject, (array_agg(sender_email ORDER BY message_ts DESC NULLS LAST,id DESC))[1] AS sender_email, MAX(message_ts) AS last_time, count(*)::int AS total_msgs FROM messages WHERE channel='gmail' GROUP BY email_account_id,COALESCE(gmail_thread_id,'legacy:'||id::text) ORDER BY last_time DESC NULLS LAST LIMIT 200");
+        res.json(rows);
+    } catch (_) {res.status(500).json({error:'Could not load Gmail threads'});}
+});
+
+app.get('/api/gmail/threads/:thread', async (req,res) => {
+    const account = req.query.account === 'legacy' ? null : Number(req.query.account);
+    if(account!==null && (!Number.isSafeInteger(account)||account<=0)) return res.status(400).json({error:'Invalid mailbox'});
+    try {
+        const {rows}=await pool.query(
+            "SELECT id,subject,sender_email,direction,raw_text,html_body,message_ts,gmail_metadata FROM messages WHERE channel='gmail' AND email_account_id IS NOT DISTINCT FROM $1::integer AND COALESCE(gmail_thread_id,'legacy:'||id::text)=$2 ORDER BY message_ts ASC NULLS LAST,id ASC",
+            [account,req.params.thread]);
+        res.json(rows.map(row=>({...row,gmail_metadata:row.gmail_metadata?{...row.gmail_metadata,attachments:(row.gmail_metadata.attachments||[]).map(({filename,size,mimeType})=>({filename,size,mimeType}))}:null})));
+    } catch (_) {res.status(500).json({error:'Could not load Gmail thread'});}
+});
+
+app.get('/api/gmail/messages/:id/attachments/:index', async (req,res) => {
+    const id=Number(req.params.id), index=Number(req.params.index);
+    if(!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(index)||index<0) return res.sendStatus(400);
+    try {
+        const {rows}=await pool.query("SELECT m.external_id,m.email_account_id,m.gmail_metadata FROM messages m JOIN email_accounts a ON a.id=m.email_account_id WHERE m.id=$1 AND m.channel='gmail' AND a.status='active'",[id]);
+        const msg=rows[0], attachment=msg?.gmail_metadata?.attachments?.[index];
+        if(!attachment) return res.sendStatus(404);
+        const limit=3*1024*1024;
+        if(attachment.size>limit) return res.status(413).send('Attachment exceeds 3 MB. Open the original email in Gmail.');
+        const buffer=await fetchGmailAttachment(msg.external_id,attachment,await getAuthClientForAccount(msg.email_account_id));
+        if(buffer.length>limit) return res.status(413).send('Attachment exceeds 3 MB. Open the original email in Gmail.');
+        res.set('Cache-Control','private, no-store');
+        res.attachment(String(attachment.filename||'attachment').replace(/[\x00-\x1f\x7f/\\]/g,'_').slice(0,180));
+        res.type('application/octet-stream');
+        res.send(buffer);
+    } catch (_) {res.status(502).send('Attachment unavailable.');}
+});
 
 /* =========================
    AI AUDIT ENDPOINT
@@ -248,6 +297,7 @@ app.get('/api/conversations/:sender', async (req, res) => {
             `SELECT m.* FROM messages m
              LEFT JOIN clients c ON m.client_id = c.id
              WHERE (m.sender_email = $1 OR c.name = $1 OR m.subject = $1 OR ('Contact (' || SPLIT_PART(m.sender_email, '@', 1) || ')') = $1)
+               AND ($2::text IS NULL OR m.channel=$2)
                AND (
                    m.channel != 'whatsapp' OR (
                        m.sender_email NOT LIKE '%status@broadcast%'
@@ -256,7 +306,7 @@ app.get('/api/conversations/:sender', async (req, res) => {
                    )
                )
              ORDER BY m.message_ts ASC`,
-            [sender]
+            [sender, ['gmail','whatsapp'].includes(req.query.channel) ? req.query.channel : null]
         );
         res.json(result.rows);
     } catch (err) {
