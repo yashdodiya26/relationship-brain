@@ -47,6 +47,33 @@ app.get('/api/cron/sync', async (req, res) => {
 
 app.use(requireAuth);               // everything below needs a valid session
 app.use(express.json({ limit: '50kb' }));
+
+// Manual Gmail sync is session-authenticated and same-origin only. Never expose CRON_SECRET to the browser.
+let manualSyncInFlight = null;
+let manualSyncLastStartedAt = 0;
+app.post('/api/sync/gmail', async (req, res) => {
+    const origin = req.get('origin');
+    if (!origin || new URL(origin).host !== req.get('host')) {
+        return res.status(403).json({ error: 'Request origin not allowed.' });
+    }
+    if (manualSyncInFlight) return res.status(409).json({ error: 'Gmail sync is already running.' });
+    if (Date.now() - manualSyncLastStartedAt < 15000) {
+        return res.status(429).json({ error: 'Please wait a few seconds before syncing again.' });
+    }
+
+    manualSyncLastStartedAt = Date.now();
+    manualSyncInFlight = runGmailSync();
+    try {
+        const result = await manualSyncInFlight;
+        res.json({ ok: result.errors === 0, ...result });
+    } catch (err) {
+        console.error('[manual-sync] Gmail sync failed:', err.message);
+        res.status(500).json({ error: 'Gmail sync failed. Check the server logs.' });
+    } finally {
+        manualSyncInFlight = null;
+    }
+});
+
 app.use(createConnectRouter());
 app.use(express.static(path.join(__dirname, 'public')));
 
