@@ -46,7 +46,9 @@ app.get('/api/cron/sync', async (req, res) => {
 
 app.use(requireAuth);               // everything below needs a valid session
 app.use(express.json({ limit: '50kb' }));
-app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy}));
+require('../routes/businessMemory').mountBusinessMemory(app,pool);
+require('../routes/actionSignals').mountActionSignals(app,pool);
+app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy,memoryEnabled:process.env.BUSINESS_MEMORY_ENABLED==='true'}));
 require('../security/onboarding').mountInviteRoutes(app);
 app.use((req,res,next)=>{
     const restricted=req.path.startsWith('/connect')||req.path==='/oauth2callback'||req.path==='/api/sync/gmail';
@@ -87,6 +89,7 @@ app.post('/api/sync/gmail', async (req, res) => {
 
 app.use(createConnectRouter());
 app.use(express.static(path.join(__dirname, 'public')));
+require('../services/customer360').mountCustomer360(app, pool);
 
 // Gmail-specific routes, all behind the existing dashboard login.
 app.get('/api/gmail/status', async (req,res) => {

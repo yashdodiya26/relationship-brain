@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Customer 360 | Relationship Brain</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1019;--panel:#121b29;--edge:#26364b;--text:#edf4ff;--muted:#9aaac0;--accent:#8ea7ff;--mint:#73dfbf}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,sans-serif}main{max-width:1280px;margin:auto;padding:24px 32px 56px}
+a{color:var(--accent);text-decoration:none}button,select{font:inherit;color:var(--text);background:#192538;border:1px solid var(--edge);border-radius:8px;padding:8px 14px}button:not(:disabled){cursor:pointer}button:disabled{opacity:.45}button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+.header{border-bottom:1px solid var(--edge);padding-bottom:18px}h1{font-size:32px;letter-spacing:-.04em;margin:14px 0 4px}h2{font-size:17px;margin:0 0 16px}p{margin:0}.muted{color:var(--muted);font-size:13px}.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.chips span{padding:4px 9px;border-radius:6px;background:#202d42;color:#b9c9ff;font-size:12px}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:24px 0}.metric,.panel{border:1px solid var(--edge);background:var(--panel);border-radius:12px;padding:18px}.metric strong{display:block;margin-top:5px;font-size:24px;letter-spacing:-.02em}
+.cols{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:16px}.side{display:flex;flex-direction:column;gap:16px}.head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}.head h2{margin:0}.message{padding:17px 0;border-bottom:1px solid var(--edge)}.message:last-child{border-bottom:0}.message .top{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.badge{font-size:11px;font-weight:650;padding:3px 8px;border-radius:6px;background:#293653;color:#a7bfff}.whatsapp{background:#143e36;color:var(--mint)}.message h3{font-size:15px;margin:10px 0 4px;overflow-wrap:anywhere}.message p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;color:#d0daeb}.source{margin-top:8px;color:var(--muted);font-size:11px}.entry{padding:12px 0;border-bottom:1px solid var(--edge);overflow-wrap:anywhere}.entry:last-child{border-bottom:0}.entry strong{font-size:14px}.status{padding:10px;color:var(--muted);font-size:13px}.error{color:#ffb4ad}.load-more{margin:18px auto 0;display:block}#identity{overflow-wrap:anywhere}#name{overflow-wrap:anywhere}[hidden]{display:none!important}
+@media(max-width:900px){main{padding:20px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.cols{grid-template-columns:1fr}}@media(max-width:480px){main{padding:14px}.metric{padding:12px}.metric strong{font-size:20px}h1{font-size:27px}}
+</style></head>
+<body><main>
+<header class="header">
+<a href="/">← Workspace</a>
+<p class="muted" style="margin-top:18px">Customer 360 / Relationship history</p>
+<h1 id="name">Loading customer…</h1><p class="muted" id="identity"></p><div class="chips" id="tags"></div>
+</header>
+<p id="notice" class="status" role="status" aria-live="polite">Loading workspace records…</p>
+<div id="profile" hidden>
+<section class="metrics" aria-label="Customer metrics">
+<div class="metric"><p class="muted">Communications</p><strong id="message-count">—</strong></div>
+<div class="metric"><p class="muted">Open tasks</p><strong id="task-count">—</strong></div>
+<div class="metric"><p class="muted">Upcoming meetings</p><strong id="meeting-count">—</strong></div>
+<div class="metric"><p class="muted">Last contact</p><strong id="last-contact">—</strong></div>
+</section>
+<div class="cols">
+<section class="panel">
+<div class="head"><h2>Unified timeline</h2><select id="channel" aria-label="Communication channel"><option value="">All channels</option><option value="gmail">Gmail</option><option value="whatsapp">WhatsApp</option></select></div>
+<div id="timeline"></div><button class="load-more" id="more" hidden>Load earlier messages</button>
+</section>
+<aside class="side"><section class="panel"><h2>Open tasks</h2><p class="muted">Up to 30 pending or overdue records.</p><div id="tasks"></div></section><section class="panel"><h2>Meeting history</h2><p class="muted">Latest 20 by scheduled date.</p><div id="meetings"></div></section></aside>
+</div></div></main><script src="/customer.js" defer></script></body></html>

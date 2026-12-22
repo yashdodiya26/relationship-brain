@@ -37,6 +37,7 @@
       const panel=$('selected-client');
       panel.replaceChildren(text('h2',c.name),text('p',c.email||c.phone||'No contact address on record','muted'));
       panel.append(text('p',fmt(c.messages)+' recorded messages · '+fmt(c.tasks)+' open tasks'),text('p',fmtDate(c.lastContact),'muted'));
+      const link=text('a','View Customer 360°');link.href='/customer.html?id='+encodeURIComponent(c.id);panel.append(link);
     };
     function renderGraph(){
       const graph=$('relationship-nodes');graph.replaceChildren();
