@@ -1,5 +1,6 @@
 require('dotenv').config();
 const { Pool } = require('pg');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 const url = process.env.DATABASE_URL || '';
 const isServerless = !!process.env.VERCEL;
@@ -18,4 +19,34 @@ const pool = new Pool({
 
 pool.on('error', (err) => console.error('[db] idle client error:', err.message));
 
-module.exports = pool;
+// Request context is populated only by server-side authentication, never client input.
+// Each data query uses a transaction-local role and workspace so pool reuse cannot leak scope.
+const workspaceContext = new AsyncLocalStorage();
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+async function systemQuery(sql, params) { return pool.query(sql, params); }
+async function defaultWorkspace() {
+    const {rows} = await systemQuery("SELECT id,name FROM public.organizations WHERE slug='default'");
+    if(rows.length!==1) throw new Error('Default workspace unavailable');
+    return {id:rows[0].id,name:rows[0].name,role:'owner',legacy:true};
+}
+function runInWorkspace(workspace,fn) {
+    if(!workspace || !UUID.test(workspace.id)) throw new Error('Invalid workspace scope');
+    return workspaceContext.run(Object.freeze({...workspace}),fn);
+}
+function currentWorkspace(){return workspaceContext.getStore();}
+async function query(sql,params) {
+    const workspace=currentWorkspace() || await defaultWorkspace();
+    const client=await pool.connect();
+    let discard=false;
+    try {
+        await client.query('BEGIN; SET LOCAL ROLE rb_app_tenant');
+        await client.query("SELECT set_config('rb.organization_id',$1,true)",[workspace.id]);
+        const result=await client.query(sql,params);
+        await client.query('COMMIT');
+        return result;
+    } catch(err) {
+        try {await client.query('ROLLBACK');} catch(_) {discard=true;}
+        throw err;
+    } finally {client.release(discard);}
+}
+module.exports = {query,systemQuery,defaultWorkspace,runInWorkspace,currentWorkspace,end:()=>pool.end()};
