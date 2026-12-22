@@ -46,6 +46,12 @@ app.get('/api/cron/sync', async (req, res) => {
 
 app.use(requireAuth);               // everything below needs a valid session
 app.use(express.json({ limit: '50kb' }));
+app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy}));
+app.use((req,res,next)=>{
+    const restricted=req.path.startsWith('/connect')||req.path==='/oauth2callback'||req.path==='/api/sync/gmail';
+    if(restricted&&!['owner','admin'].includes(req.workspace?.role))return res.status(403).json({error:'Workspace administrator required'});
+    next();
+});
 
 // Manual Gmail sync is session-authenticated and same-origin only. Never expose CRON_SECRET to the browser.
 let manualSyncInFlight = null;

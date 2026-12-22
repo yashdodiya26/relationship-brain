@@ -75,6 +75,7 @@ async function syncAccount(acc) {
 }
 
 async function runGmailSync() {
+    if (!pool.currentWorkspace()) return pool.runInWorkspace(await pool.defaultWorkspace(),runGmailSync);
     const result = { accountsProcessed:0, fetched:0, imported:0, errors:0, pending:0, busy:0 };
     const accounts = await listActiveAccounts();
     // Rotate across mailboxes by oldest last-sync timestamp, to avoid starving later accounts.
@@ -91,7 +92,7 @@ async function runGmailSync() {
         } catch (_) {result.errors++;}
     }
     // Legacy local token remains supported; connected mailboxes use persisted cursors.
-    if (!accounts.length && fs.existsSync(TOKEN_PATH)) {
+    if (!accounts.length && pool.currentWorkspace()?.legacy && fs.existsSync(TOKEN_PATH)) {
         try {
             const {rows} = await pool.query("SELECT MAX(message_ts) AS last_ts FROM messages WHERE channel='gmail' AND email_account_id IS NULL");
             const after = rows[0].last_ts ? Math.floor(new Date(rows[0].last_ts).getTime()/1000)-300 : null;
