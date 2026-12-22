@@ -21,6 +21,8 @@ app.set('trust proxy', 1); // behind nginx/caddy/ALB so req.ip and secure cookie
 app.disable('x-powered-by');
 
 app.use(securityHeaders);
+// A dedicated signed provider callback must receive exact bytes before browser CSRF/auth.
+require('../whatsapp/metaReceiver').mountMetaWebhook(app,express,pool);
 app.use(requireSameOriginForWrites);
 // Same-origin dashboard needs no CORS. Allow other origins only if explicitly listed.
 if (process.env.CORS_ORIGINS) {
@@ -49,6 +51,7 @@ app.use(express.json({ limit: '50kb' }));
 require('../routes/businessMemory').mountBusinessMemory(app,pool);
 require('../routes/actionSignals').mountActionSignals(app,pool);
 require('../routes/opportunitySignals').mountOpportunitySignals(app,pool);
+require('../routes/workflowPreview').mountWorkflowPreview(app,pool);
 require('../routes/whatsappChatImport').mountChatImport(app,pool);
 app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy,memoryEnabled:process.env.BUSINESS_MEMORY_ENABLED==='true',whatsappImportEnabled:process.env.WHATSAPP_CHAT_IMPORT_ENABLED==='true'}));
 require('../security/onboarding').mountInviteRoutes(app);
@@ -91,11 +94,12 @@ app.post('/api/sync/gmail', async (req, res) => {
 
 app.use(createConnectRouter());
 app.use((req,res,next)=>{
-    if(['/command-center.html','/customer.html'].includes(req.path) && !['owner','admin'].includes(req.workspace?.role)) return res.sendStatus(403);
+    if(['/command-center.html','/customer.html','/inbox.html'].includes(req.path) && !['owner','admin'].includes(req.workspace?.role)) return res.sendStatus(403);
     next();
 });
 app.use(express.static(path.join(__dirname, 'public')));
 require('../services/customer360').mountCustomer360(app, pool);
+require('../services/unifiedInbox').mountUnifiedInbox(app, pool);
 
 // Gmail-specific routes, all behind the existing dashboard login.
 app.get('/api/gmail/status', async (req,res) => {
