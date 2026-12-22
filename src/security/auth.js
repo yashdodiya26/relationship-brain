@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const pool = require('../db/pool');
 
 const COOKIE = 'rb_session';
+const EMPLOYEE_COOKIE = 'rb_employee_access';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
 function secret() {
@@ -64,9 +65,37 @@ function securityHeaders(req, res, next) {
 
 const PUBLIC_PATHS = new Set(['/login', '/healthz']);
 
-function requireAuth(req, res, next) {
-    if (PUBLIC_PATHS.has(req.path) || hasSession(req)) return next();
-    if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Login required' });
+function employeeConfig() {
+    if(process.env.EMPLOYEE_AUTH_ENABLED!=='true') return null;
+    const base=(process.env.SUPABASE_URL||'').replace(/\/+$/,'');
+    const key=process.env.SUPABASE_PUBLISHABLE_KEY;
+    if(!base.startsWith('https://')||!key) return null;
+    return {base,key,issuer:base+'/auth/v1'};
+}
+async function verifiedMembership(token) {
+    const cfg=employeeConfig();
+    if(!cfg || !token || token.length>8192) return null;
+    const response=await fetch(cfg.base+'/auth/v1/user',{headers:{apikey:cfg.key,Authorization:'Bearer '+token},signal:AbortSignal.timeout(6000)});
+    if(!response.ok) return null;
+    const user=await response.json();
+    if(!user.id||!user.email_confirmed_at) return null;
+    const {rows}=await pool.systemQuery(
+        'SELECT o.id,o.name,m.role FROM rb_private.organization_members m JOIN public.organizations o ON o.id=m.organization_id WHERE m.identity_issuer=$1 AND m.identity_subject=$2',
+        [cfg.issuer,user.id]);
+    // Until workspace selection is implemented, ambiguous or absent membership is denied.
+    return rows.length===1 ? {...rows[0],legacy:false} : null;
+}
+async function requireAuth(req,res,next) {
+    if(PUBLIC_PATHS.has(req.path)) return next();
+    try {
+        const employeeToken=parseCookies(req)[EMPLOYEE_COOKIE];
+        const workspace=employeeToken ? await verifiedMembership(employeeToken) : hasSession(req) ? await pool.defaultWorkspace() : null;
+        if(workspace) {
+            req.workspace=workspace;
+            return pool.runInWorkspace(workspace,next);
+        }
+    } catch(err) {console.error('[security] identity verification unavailable:',err.code||'unknown');return res.status(503).json({error:'Authentication temporarily unavailable'});}
+    if(req.path.startsWith('/api/'))return res.status(401).json({error:'Login required'});
     return res.redirect('/login');
 }
 
@@ -75,14 +104,14 @@ function requireAuth(req, res, next) {
 function loginBucket(ip) { return sign('login-rate:' + String(ip || 'unknown')); }
 
 async function countAttempt(bucket) {
-    const {rows} = await pool.query(
+    const {rows} = await pool.systemQuery(
         "INSERT INTO rb_private.login_attempts(bucket,attempts,reset_at) VALUES($1,1,now()+interval '15 minutes') ON CONFLICT(bucket) DO UPDATE SET attempts=CASE WHEN login_attempts.reset_at<=now() THEN 1 ELSE LEAST(login_attempts.attempts+1,6) END, reset_at=CASE WHEN login_attempts.reset_at<=now() THEN now()+interval '15 minutes' ELSE login_attempts.reset_at END RETURNING attempts",
         [bucket]);
     return Number(rows[0].attempts);
 }
 
 async function auditSecurityEvent(event) {
-    try { await pool.query('INSERT INTO rb_private.security_events(event_type) VALUES($1)',[event]); }
+    try { await pool.systemQuery('INSERT INTO rb_private.security_events(event_type) VALUES($1)',[event]); }
     catch (err) { console.warn('[security] audit write failed:',err.code || 'unknown'); }
 }
 
@@ -123,15 +152,16 @@ function mountAuthRoutes(app, express) {
         const bucket=loginBucket(req.ip);
         try {
             // Remove stale counters without retaining raw network identifiers.
-            await pool.query("DELETE FROM rb_private.login_attempts WHERE reset_at < now()-interval '1 day'");
+            await pool.systemQuery("DELETE FROM rb_private.login_attempts WHERE reset_at < now()-interval '1 day'");
             if(await countAttempt(bucket)>5) {
                 await auditSecurityEvent('login_throttled');
                 return res.status(429).type('html').send(loginPage('Too many attempts. Try again in 15 minutes.'));
             }
             const expected=process.env.DASHBOARD_PASSWORD||'';
             if(expected && safeEqual(req.body.password||'',expected)) {
-                await pool.query("DELETE FROM rb_private.login_attempts WHERE bucket=$1",[bucket]);
+                await pool.systemQuery("DELETE FROM rb_private.login_attempts WHERE bucket=$1",[bucket]);
                 await auditSecurityEvent('login_success');
+                res.append('Set-Cookie',cookieString(EMPLOYEE_COOKIE,'',0));
                 issueSession(res);
                 return res.redirect('/');
             }
@@ -142,9 +172,38 @@ function mountAuthRoutes(app, express) {
             return res.status(503).type('html').send(loginPage('Login temporarily unavailable. Try again shortly.'));
         }
     });
+    // Disabled by default; requires explicit configuration and a verified membership.
+    app.get('/employee/login',(req,res)=>{
+        if(!employeeConfig())return res.sendStatus(404);
+        res.type('html').send('<!doctype html><html><meta charset="utf-8"><title>Employee login</title><body><h1>Relationship Brain employee login</h1><form method="post"><label>Email <input type="email" name="email" required autocomplete="username"></label><label>Password <input type="password" name="password" required autocomplete="current-password"></label><button>Sign in</button></form></body></html>');
+    });
+    app.post('/employee/login',express.urlencoded({extended:false,limit:'4kb'}),async(req,res)=>{
+        const cfg=employeeConfig();
+        if(!cfg)return res.sendStatus(404);
+        try {
+            if(await countAttempt(loginBucket(req.ip))>5)return res.sendStatus(429);
+            const response=await fetch(cfg.base+'/auth/v1/token?grant_type=password',{
+                method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},
+                body:JSON.stringify({email:String(req.body.email||''),password:String(req.body.password||'')}),
+                signal:AbortSignal.timeout(6000)
+            });
+            if(!response.ok)return res.status(401).send('Sign-in failed.');
+            const data=await response.json();
+            const workspace=await verifiedMembership(data.access_token);
+            if(!workspace)return res.status(403).send('No verified workspace membership.');
+            const ttl=Math.min(3600,Number(data.expires_in)||0)*1000;
+            if(ttl<=0)return res.sendStatus(401);
+            await pool.systemQuery("DELETE FROM rb_private.login_attempts WHERE bucket=$1",[loginBucket(req.ip)]);
+            await auditSecurityEvent('login_success');
+            res.append('Set-Cookie',cookieString(COOKIE,'',0));
+            res.append('Set-Cookie',cookieString(EMPLOYEE_COOKIE,data.access_token,ttl));
+            res.redirect('/');
+        } catch(err){console.error('[security] employee login unavailable:',err.code||'unknown');res.status(503).send('Sign-in unavailable.');}
+    });
     app.post('/logout', async (req, res) => {
         if(hasSession(req)) await auditSecurityEvent('logout');
         res.append('Set-Cookie', cookieString(COOKIE, '', 0));
+        res.append('Set-Cookie', cookieString(EMPLOYEE_COOKIE, '', 0));
         res.redirect('/login');
     });
 }
