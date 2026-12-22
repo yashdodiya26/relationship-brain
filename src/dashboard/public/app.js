@@ -178,7 +178,7 @@ async function loadClients() {
     if (!container) return;
     container.innerHTML = clients.length === 0 ? '<tr><td colspan="4" class="p-4 text-center text-appleGray">No clients found.</td></tr>' : clients.map(c => `
       <tr class="hover:bg-white/5 transition-all">
-        <td class="p-4 font-medium text-white">${escapeHtml(c.name || 'Unknown')}</td>
+        <td class="p-4 font-medium text-white"><a href="/customer.html?id=${encodeURIComponent(String(c.id))}" class="hover:underline" style="color:var(--accent)">${escapeHtml(c.name || 'Unknown')}</a></td>
         <td class="p-4 text-appleGray">${escapeHtml(c.phone || '—')}</td>
         <td class="p-4 text-appleGray">${escapeHtml(c.email || '—')}</td>
         <td class="p-4 text-appleGray">${timeAgo(c.last_contact || c.created_at)}</td>
