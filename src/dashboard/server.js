@@ -49,6 +49,7 @@ app.use(express.json({ limit: '50kb' }));
 require('../routes/businessMemory').mountBusinessMemory(app,pool);
 require('../routes/actionSignals').mountActionSignals(app,pool);
 require('../routes/opportunitySignals').mountOpportunitySignals(app,pool);
+require('../routes/workflowPreview').mountWorkflowPreview(app,pool);
 require('../routes/whatsappChatImport').mountChatImport(app,pool);
 app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy,memoryEnabled:process.env.BUSINESS_MEMORY_ENABLED==='true',whatsappImportEnabled:process.env.WHATSAPP_CHAT_IMPORT_ENABLED==='true'}));
 require('../security/onboarding').mountInviteRoutes(app);
