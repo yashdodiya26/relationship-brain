@@ -55,7 +55,8 @@ function hasSession(req) {
 function securityHeaders(req, res, next) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('Referrer-Policy', 'no-referrer');
+    // Keep same-origin form POST Origin intact; never send referrers to other origins.
+    res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('Cache-Control', 'no-store');
     if ((process.env.PUBLIC_BASE_URL || '').startsWith('https://')) {
         res.setHeader('Strict-Transport-Security', 'max-age=15552000');
@@ -126,6 +127,7 @@ function requireSameOriginForWrites(req,res,next) {
         return res.status(403).json({error:message});
     };
     if(site==='cross-site') return reject('cross_site');
+    if(origin==='null') return reject('opaque_origin');
     if(origin) {
         try {
             const url=new URL(origin);
