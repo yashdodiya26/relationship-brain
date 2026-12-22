@@ -2,6 +2,7 @@
 
 const { searchMemory, canRead, MemoryInputError, SOURCE_SQL } = require('../services/businessMemory');
 const path = require('node:path');
+const {privateConfig,answerMemory}=require('../services/privateOllama');
 
 function mountBusinessMemory(app,pool) {
     const enabled = ()=>process.env.BUSINESS_MEMORY_ENABLED==='true';
@@ -18,6 +19,22 @@ function mountBusinessMemory(app,pool) {
             if(err instanceof MemoryInputError) return res.status(400).json({error:err.message});
             return res.status(503).json({error:'Memory search unavailable.'});
         }
+    });
+    const active = new Set(); // best-effort per server instance; private gateway must enforce global limits
+    app.get('/api/memory/capabilities',gate,(req,res)=>{
+        res.json({privateAnswerConfigured:!!privateConfig(req.workspace)});
+    });
+    app.post('/api/memory/answer',gate,async(req,res)=>{
+        if(!privateConfig(req.workspace))return res.status(503).json({error:'Private AI is not configured for this workspace.'});
+        if(req.body?.consent!==true)return res.status(400).json({error:'Confirm private inference before generating an answer.'});
+        const id=req.workspace.id;
+        if(active.has(id))return res.status(429).json({error:'A private AI request is already in progress.'});
+        active.add(id);
+        try{res.json(await answerMemory(pool,req.workspace,req.body));}
+        catch(err){
+            if(err instanceof MemoryInputError)return res.status(400).json({error:err.message});
+            return res.status(503).json({error:'Private AI unavailable or answer validation failed. Evidence search remains available.'});
+        }finally{active.delete(id);}
     });
     app.get('/api/memory/sources/:id',gate,async(req,res)=>{
         const id=Number(req.params.id);
