@@ -146,6 +146,7 @@ button{background:#1a73e8;color:#fff;border:0;border-radius:6px;cursor:pointer}.
 }
 
 function mountAuthRoutes(app, express) {
+    require('./onboarding').mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBucket});
     app.get('/healthz', (req, res) => res.json({ ok: true }));
     app.get('/login', (req, res) => res.type('html').send(loginPage('')));
     app.post('/login', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
