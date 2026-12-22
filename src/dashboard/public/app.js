@@ -1,5 +1,8 @@
 const API = '';
 let activeSender = null;
+let activeGmailThread = null;
+let gmailSelectionVersion = 0;
+let gmailResumeTimer = null;
 let currentTab = 'overview';
 let gmailAutoSyncTimer = null;
 
@@ -22,7 +25,7 @@ function formatDateTime(dateStr) {
 }
 
 function escapeHtml(str) { 
-  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); 
+  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); 
 }
 
 function escapeForIframe(html) {
@@ -30,14 +33,21 @@ function escapeForIframe(html) {
 }
 
 function emailPreviewDocument(html) {
-  let documentHtml = String(html || '');
-  const policy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src https: data:; style-src \'unsafe-inline\' https:; font-src https: data:;">';
-  if (/<head[^>]*>/i.test(documentHtml)) {
-    documentHtml = documentHtml.replace(/<head([^>]*)>/i, (match) => match + policy);
-  } else {
-    documentHtml = '<!doctype html><html><head><meta charset="utf-8">' + policy + '</head><body>' + documentHtml + '</body></html>';
-  }
-  return documentHtml;
+  const template = document.createElement('template');
+  template.innerHTML = String(html || '');
+  const doc = template.content;
+  doc.querySelectorAll('script,iframe,object,embed,base,meta,link,form,video,audio,source,svg').forEach(el=>el.remove());
+  doc.querySelectorAll('*').forEach(el=>{
+    for (const attr of [...el.attributes]) {
+      if (/^on/i.test(attr.name) || ['srcset','background','action','formaction'].includes(attr.name.toLowerCase())) el.removeAttribute(attr.name);
+      if (attr.name.toLowerCase()==='src' && !/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(attr.value)) el.removeAttribute(attr.name);
+      if (attr.name.toLowerCase()==='href') el.removeAttribute(attr.name);
+    }
+  });
+  const policy = doc.createElement('meta');
+  policy.httpEquiv='Content-Security-Policy';
+  policy.content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none';";
+  return '<!doctype html><html><head>'+policy.outerHTML+'</head><body>'+template.innerHTML+'</body></html>';
 }
 
 function toggleSidebar() {
@@ -58,6 +68,7 @@ function toggleSidebar() {
 
 function switchTab(tabName) {
   currentTab = tabName;
+  if (gmailResumeTimer) { clearTimeout(gmailResumeTimer); gmailResumeTimer = null; }
   ['overview', 'gmail', 'whatsapp', 'clients', 'tasks'].forEach(t => {
     const view = document.getElementById(`view-${t}`);
     const nav = document.getElementById(`nav-${t}`);
@@ -80,6 +91,7 @@ function switchTab(tabName) {
   }
   if (tabName === 'gmail') {
     loadConversations('gmail');
+    loadGmailStatus();
     syncGmail();
     gmailAutoSyncTimer = setInterval(() => {
       if (currentTab === 'gmail') syncGmail();
@@ -168,12 +180,16 @@ async function syncGmail() {
 
     status.textContent = data.errors
       ? `Imported ${data.imported || 0}; ${data.errors} account error(s)`
-      : `Done — ${data.imported || 0} new email(s) imported`;
+      : data.busy ? 'Another sync is running' : data.pending ? `Imported ${data.imported || 0}; more emails queued` : `Done — ${data.imported || 0} new email(s) imported`;
     status.className = data.errors
       ? 'text-[10px] text-amber-400'
       : 'text-[10px] text-emerald-400';
 
-    await Promise.all([loadSummary(), loadConversations('gmail'), loadClients(), loadTasks()]);
+    await Promise.all([loadSummary(), loadConversations('gmail'), loadClients(), loadTasks(), loadGmailStatus()]);
+    if (activeGmailThread && currentTab === 'gmail') await selectGmailThread(activeGmailThread);
+    if (data.pending && !data.errors && !data.busy && currentTab === 'gmail') {
+      clearTimeout(gmailResumeTimer); gmailResumeTimer = setTimeout(syncGmail, 16000);
+    }
   } catch (err) {
     status.textContent = err.message || 'Gmail sync failed.';
     status.className = 'text-[10px] text-red-400';
@@ -184,6 +200,7 @@ async function syncGmail() {
 }
 
 async function loadConversations(channel) {
+  if (channel === 'gmail') return loadGmailThreads();
   const containerId = channel === 'gmail' ? 'gmail-conversations-list' : 'whatsapp-conversations-list';
   const container = document.getElementById(containerId);
   if (!container) return;
@@ -196,7 +213,7 @@ async function loadConversations(channel) {
       const isSelected = activeSender === conv.sender_email;
       const icon = channel === 'gmail' ? '<i class="fa-solid fa-envelope text-blue-400"></i>' : '<i class="fa-brands fa-whatsapp text-emerald-400"></i>';
       return `
-        <div onclick="selectConversation('${encodeURIComponent(conv.sender_email)}', '${escapeHtml(conv.sender_email)}', '${channel}')" class="p-3.5 hover:bg-white/5 cursor-pointer transition-all border-b border-white/5 ${isSelected ? 'bg-white/10' : ''}">
+        <div data-sender="${escapeHtml(conv.sender_email)}" class="p-3.5 hover:bg-white/5 cursor-pointer transition-all border-b border-white/5 ${isSelected ? 'bg-white/10' : ''}">
           <div class="flex items-center justify-between">
             <span class="text-xs font-semibold text-white truncate flex items-center space-x-2">
               ${icon}<span class="truncate">${escapeHtml(conv.sender_email)}</span>
@@ -209,6 +226,7 @@ async function loadConversations(channel) {
         </div>
       `;
     }).join('');
+    container.querySelectorAll('[data-sender]').forEach(el=>el.addEventListener('click',()=>selectConversation(encodeURIComponent(el.dataset.sender), escapeHtml(el.dataset.sender), channel)));
   } catch (err) { console.error(err); }
 }
 
@@ -238,13 +256,13 @@ async function selectConversation(encodedSender, displaySender, channel) {
   msgContainer.innerHTML = '<div class="m-auto text-appleGray text-xs">Loading audit logs...</div>';
 
   try {
-    const res = await fetch(`${API}/api/conversations/${encodedSender}?t=${new Date().getTime()}`);
+    const res = await fetch(`${API}/api/conversations/${encodedSender}?channel=${encodeURIComponent(channel)}&t=${new Date().getTime()}`);
     const messages = await res.json();
 
     messages.sort((a, b) => new Date(a.message_ts || 0) - new Date(b.message_ts || 0));
 
     msgContainer.innerHTML = messages.map(m => {
-      const isOut = m.direction === 'outgoing' || m.sender_email === 'outgoing';
+      const isOut = m.direction === 'outbound' || m.direction === 'outgoing' || m.sender_email === 'outgoing';
       const contentText = m.raw_text || m.body || m.snippet || m.message || m.text || '';
       const emailHtml = channel === 'gmail' ? (m.html_body || '') : '';
       
@@ -267,6 +285,69 @@ async function selectConversation(encodedSender, displaySender, channel) {
     }).join('');
     msgContainer.scrollTop = msgContainer.scrollHeight;
   } catch (err) { msgContainer.innerHTML = '<div class="m-auto text-appleGray text-xs">Failed to load timeline records.</div>'; }
+}
+
+async function loadGmailStatus() {
+  const el = document.getElementById('gmail-account-status');
+  if (!el) return;
+  try {
+    const res = await fetch('/api/gmail/status');
+    if (!res.ok) throw Error('Status unavailable');
+    const accounts = await res.json();
+    el.textContent = !accounts.length ? 'No mailbox connected' : accounts.map(a => a.email + ': ' + (a.sync_error || (a.status !== 'active' ? 'Reconnect needed' : a.busy ? 'Syncing' : (a.pending?'More emails queued · ':'') + 'Last sync ' + timeAgo(a.last_sync_at)))).join(' | ');
+  } catch (_) {el.textContent = 'Mailbox status unavailable';}
+}
+
+async function loadGmailThreads() {
+  const el = document.getElementById('gmail-conversations-list');
+  try {
+    const res=await fetch('/api/gmail/threads');
+    if(!res.ok) throw Error('Threads unavailable');
+    const threads=await res.json();
+    el.replaceChildren();
+    if(!threads.length) {el.textContent='No Gmail messages found';return;}
+    for(const thread of threads) {
+      const button=document.createElement('button');
+      button.className='block text-left w-full p-3.5 border-b border-white/5 hover:bg-white/10';
+      const title=document.createElement('div');title.className='text-xs font-semibold truncate text-white';title.textContent=thread.subject||'(No subject)';
+      const detail=document.createElement('div');detail.className='text-[11px] text-appleGray truncate mt-1';detail.textContent=(thread.sender_email||'')+' · '+thread.total_msgs+' email(s) · '+timeAgo(thread.last_time);
+      button.append(title,detail);button.addEventListener('click',()=>selectGmailThread(thread));el.append(button);
+    }
+  } catch (_) {el.textContent='Could not load Gmail threads.';}
+}
+
+async function selectGmailThread(thread) {
+  activeGmailThread=thread;
+  const selection=++gmailSelectionVersion;
+  const head=document.getElementById('gmail-chat-header'), body=document.getElementById('gmail-chat-messages');
+  head.textContent=thread.subject||'(No subject)';body.textContent='Loading thread...';
+  try {
+    const res=await fetch('/api/gmail/threads/'+encodeURIComponent(thread.thread_id)+'?account='+encodeURIComponent(thread.email_account_id??'legacy'));
+    if(!res.ok) throw Error('Thread unavailable');
+    const messages=await res.json();
+    if(selection!==gmailSelectionVersion)return;
+    body.replaceChildren();
+    for(const m of messages) {
+      const article=document.createElement('article');
+      article.className='glass-panel rounded-xl p-4 text-xs text-slate-200 border border-white/10';
+      const info=document.createElement('div');info.className='mb-3 pb-2 border-b border-white/10 text-appleGray';
+      const out=m.direction==='outbound';const metadata=m.gmail_metadata||{};
+      info.textContent=(out?'Sent':'Received')+' · '+(m.sender_email||'Unknown sender')+' · '+formatDateTime(m.message_ts)+(metadata.to?.length?' · To: '+metadata.to.join(', '):'');
+      article.append(info);
+      if(m.html_body) {
+        const frame=document.createElement('iframe');frame.title='Email content (remote images blocked)';frame.className='w-full h-[520px] border-0 rounded-lg bg-white';
+        frame.setAttribute('sandbox','');frame.referrerPolicy='no-referrer';frame.loading='lazy';frame.srcdoc=emailPreviewDocument(m.html_body);article.append(frame);
+      } else {const text=document.createElement('div');text.className='whitespace-pre-wrap break-words';text.textContent=m.raw_text||'No text content available';article.append(text);}
+      for(const [index,file] of (metadata.attachments||[]).entries()) {
+        const link=document.createElement('a');link.className='block mt-3 text-blue-300 truncate';link.textContent='Attachment: '+file.filename+' ('+Math.ceil(file.size/1024)+' KB)';
+        if(file.size<=3*1024*1024 && thread.email_account_id!=null){link.href='/api/gmail/messages/'+m.id+'/attachments/'+index;link.setAttribute('download','');}
+        else link.textContent+=' — open in Gmail to download';
+        article.append(link);
+      }
+      body.append(article);
+    }
+    body.scrollTop=body.scrollHeight;
+  } catch (_) {if(selection===gmailSelectionVersion)body.textContent='Could not load Gmail thread.';}
 }
 
 function refreshAll() {

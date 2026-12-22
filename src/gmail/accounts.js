@@ -4,7 +4,7 @@ const { decrypt } = require('../security/crypto');
 
 async function listActiveAccounts() {
     const res = await pool.query(
-        `SELECT id, email FROM email_accounts WHERE provider = 'gmail' AND status = 'active' ORDER BY id`
+        `SELECT id, email FROM email_accounts WHERE provider = 'gmail' AND status = 'active' ORDER BY last_sync_at ASC NULLS FIRST, id`
     );
     return res.rows;
 }

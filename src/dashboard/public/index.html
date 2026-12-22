@@ -41,7 +41,7 @@
                 <i class="fa-solid fa-chart-pie w-5 text-center"></i><span class="nav-label">Overview</span>
             </a>
             <a onclick="switchTab('gmail')" id="nav-gmail" class="flex items-center space-x-3 px-3 py-2.5 rounded-xl text-xs font-medium text-appleGray hover:text-white hover:bg-white/5 cursor-pointer transition-all">
-                <i class="fa-solid fa-envelope w-5 text-center"></i><span class="nav-label">Gmail Inbox</span>
+                <i class="fa-solid fa-envelope w-5 text-center"></i><span class="nav-label">Gmail</span>
             </a>
             <a onclick="switchTab('whatsapp')" id="nav-whatsapp" class="flex items-center space-x-3 px-3 py-2.5 rounded-xl text-xs font-medium text-appleGray hover:text-white hover:bg-white/5 cursor-pointer transition-all">
                 <i class="fa-brands fa-whatsapp w-5 text-center"></i><span class="nav-label">WhatsApp Chat</span>
@@ -119,6 +119,7 @@
                                     <i class="fa-solid fa-arrows-rotate mr-1.5"></i> Sync Gmail
                                 </button>
                                 <span id="gmail-sync-status" class="text-[10px] text-appleGray" role="status" aria-live="polite">Ready to sync</span>
+                                <span id="gmail-account-status" class="text-[10px] text-appleGray break-all" role="status"></span>
                             </div>
                         </div>
                         <div id="gmail-conversations-list" class="flex-1 overflow-y-auto"></div>
