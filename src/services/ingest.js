@@ -1,7 +1,7 @@
 require('dotenv').config();
 const fs = require('fs');
 const pool = require('../db/pool');
-const { fetchNewGmailMessages } = require('../gmail/fetchMessages');
+const { fetchNewGmailMessages, fetchGmailMessageBody } = require('../gmail/fetchMessages');
 const { TOKEN_PATH } = require('../gmail/authClient');
 const { listActiveAccounts, getAuthClientForAccount, markNeedsReconnect, touchLastSync } = require('../gmail/accounts');
 const { classifyMessage } = require('../classifier/gemini');
@@ -30,7 +30,7 @@ async function processMessages(messages, accountId) {
         console.log(`[ingest] msg ${msg.externalId} -> ${classification.intent}`);
 
         const columns = ['client_id', 'channel', 'direction', 'external_id', 'raw_text', 'html_body', 'subject', 'classified', 'message_ts', 'sender_email'];
-        const values = [client.id, msg.channel, msg.direction, msg.externalId, msg.rawText, msg.htmlBody || null, msg.subject, classification, msg.messageTs, msg.fromEmail];
+        const values = [client.id, msg.channel, msg.direction, msg.externalId, msg.rawText, msg.htmlBody || '', msg.subject, classification, msg.messageTs, msg.fromEmail];
         if (accountId) { columns.push('email_account_id'); values.push(accountId); }
 
         const placeholders = values.map((_, i) => `$${i + 1}`).join(', ');
@@ -54,13 +54,41 @@ async function processMessages(messages, accountId) {
     return imported;
 }
 
+async function backfillHtmlBodies(accountId, authClient) {
+    const pending = await pool.query(
+        `SELECT id, external_id FROM messages
+         WHERE channel = 'gmail' AND html_body IS NULL
+           AND email_account_id IS NOT DISTINCT FROM $1
+         ORDER BY message_ts DESC LIMIT 25`,
+        [accountId]
+    );
+    let updated = 0;
+    for (const row of pending.rows) {
+        try {
+            const body = await fetchGmailMessageBody(row.external_id, authClient);
+            await pool.query(
+                `UPDATE messages
+                 SET html_body = $1,
+                     raw_text = CASE WHEN COALESCE(raw_text, '') = '' THEN $2 ELSE raw_text END
+                 WHERE id = $3 AND html_body IS NULL`,
+                [body.htmlBody || '', body.rawText || '', row.id]
+            );
+            updated += 1;
+        } catch (err) {
+            console.warn(`[ingest] Could not refresh stored Gmail body ${row.external_id}:`, err.message);
+        }
+    }
+    return updated;
+}
+
 async function syncOne(accountId, authClient) {
     const after = await getLastSyncTimestamp(accountId);
     const messages = await fetchNewGmailMessages(after, authClient);
     console.log(`[ingest] ${accountId ? 'account ' + accountId : 'legacy token'}: ${messages.length} new message(s)`);
     const imported = await processMessages(messages, accountId);
+    const htmlBackfilled = await backfillHtmlBodies(accountId, authClient);
     if (accountId) await touchLastSync(accountId);
-    return { fetched: messages.length, imported };
+    return { fetched: messages.length, imported, htmlBackfilled };
 }
 
 async function runGmailSync() {
