@@ -24,9 +24,9 @@ function extractBodies(payload) {
 
 function htmlToText(html) {
     return String(html || '')
-        .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')
-        .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')
-        .replace(/<\\/(p|div|br|li|tr|h[1-6])\\s*>/gi, '\\n')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<\/(p|div|br|li|tr|h[1-6])\s*>/gi, '\n')
         .replace(/<[^>]+>/g, ' ')
         .replace(/&nbsp;/gi, ' ')
         .replace(/&amp;/gi, '&')
@@ -34,8 +34,8 @@ function htmlToText(html) {
         .replace(/&gt;/gi, '>')
         .replace(/&quot;/gi, '"')
         .replace(/&#39;/gi, "'")
-        .replace(/[ \\t]+/g, ' ')
-        .replace(/\\n[ \\t]+/g, '\\n')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n[ \t]+/g, '\n')
         .trim();
 }
 
@@ -71,7 +71,7 @@ async function fetchNewGmailMessages(afterTimestamp, authClient) {
         const msgRes = await gmail.users.messages.get({ userId: 'me', id: m.id, format: 'full' });
         const headers = msgRes.data.payload.headers;
         const fromRaw = getHeader(headers, 'From');
-        const emailMatch = fromRaw.match(/<([^>]+)>/) || fromRaw.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/i);
+        const emailMatch = fromRaw.match(/<([^>]+)>/) || fromRaw.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
         const fromEmail = (emailMatch ? (emailMatch[1] || emailMatch[0]) : fromRaw).trim().toLowerCase();
         const bodies = extractBodies(msgRes.data.payload);
 
