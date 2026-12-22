@@ -21,6 +21,8 @@ app.set('trust proxy', 1); // behind nginx/caddy/ALB so req.ip and secure cookie
 app.disable('x-powered-by');
 
 app.use(securityHeaders);
+// A dedicated signed provider callback must receive exact bytes before browser CSRF/auth.
+require('../whatsapp/metaReceiver').mountMetaWebhook(app,express,pool);
 app.use(requireSameOriginForWrites);
 // Same-origin dashboard needs no CORS. Allow other origins only if explicitly listed.
 if (process.env.CORS_ORIGINS) {
