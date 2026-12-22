@@ -18,6 +18,7 @@ async function getLastSyncTimestamp(accountId) {
 }
 
 async function processMessages(messages, accountId) {
+    let imported = 0;
     for (const msg of messages) {
         const client = await findOrCreateClientByEmail(msg.fromEmail);
         if (!client) continue;
@@ -37,6 +38,7 @@ async function processMessages(messages, accountId) {
             values
         );
         if (inserted.rows.length === 0) continue;
+        imported += 1;
         const messageId = inserted.rows[0].id;
 
         if (classification.intent === 'task_request') {
@@ -47,28 +49,36 @@ async function processMessages(messages, accountId) {
             await createMeetingEvent({ clientId: client.id, messageId, clientName: client.name, meetingIso: classification.meeting_datetime, summary: classification.summary });
         }
     }
+    return imported;
 }
 
 async function syncOne(accountId, authClient) {
     const after = await getLastSyncTimestamp(accountId);
     const messages = await fetchNewGmailMessages(after, authClient);
     console.log(`[ingest] ${accountId ? 'account ' + accountId : 'legacy token'}: ${messages.length} new message(s)`);
-    await processMessages(messages, accountId);
+    const imported = await processMessages(messages, accountId);
     if (accountId) await touchLastSync(accountId);
+    return { fetched: messages.length, imported };
 }
 
 async function runGmailSync() {
     let accounts = [];
+    const result = { accountsProcessed: 0, fetched: 0, imported: 0, errors: 0 };
     try {
         accounts = await listActiveAccounts();
     } catch (err) {
-        console.warn('[ingest] email_accounts table missing - run migration 005. Using legacy token.json only.');
+        result.errors += 1;
+        console.warn('[ingest] Could not list connected Gmail accounts:', err.message);
     }
 
     for (const acc of accounts) {
         try {
-            await syncOne(acc.id, await getAuthClientForAccount(acc.id));
+            const stats = await syncOne(acc.id, await getAuthClientForAccount(acc.id));
+            result.accountsProcessed += 1;
+            result.fetched += stats.fetched;
+            result.imported += stats.imported;
         } catch (err) {
+            result.errors += 1;
             const revoked = /invalid_grant|unauthorized_client|invalid_request/i.test(err.message || '') || err?.response?.data?.error === 'invalid_grant';
             if (revoked) {
                 await markNeedsReconnect(acc.id);
@@ -80,9 +90,17 @@ async function runGmailSync() {
     }
 
     if (fs.existsSync(TOKEN_PATH)) {
-        await syncOne(null, undefined).catch((err) => console.error('[ingest] legacy sync failed:', err.message));
+        try {
+            const stats = await syncOne(null, undefined);
+            result.fetched += stats.fetched;
+            result.imported += stats.imported;
+        } catch (err) {
+            result.errors += 1;
+            console.error('[ingest] legacy sync failed:', err.message);
+        }
     }
-    console.log('Sync complete.');
+    console.log('Sync complete.', result);
+    return result;
 }
 
 async function startApp() {
