@@ -3,7 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const pool = require('../db/pool');
-const { runGmailSync } = require('../services/ingest');
+const { runGmailSync, runScheduledGmailSync } = require('../services/ingest');
 const { getAuthClientForAccount } = require('../gmail/accounts');
 const { fetchGmailAttachment } = require('../gmail/fetchMessages');
 const { securityHeaders, requireAuth, mountAuthRoutes, secret, safeEqual, requireSameOriginForWrites } = require('../security/auth');
@@ -36,7 +36,7 @@ app.get('/api/cron/sync', async (req, res) => {
         return res.status(401).json({ error: 'Unauthorized' });
     }
     try {
-        const result = await runGmailSync();
+        const result = await runScheduledGmailSync();
         res.status(result.errors ? 502 : 200).json({ ok: result.errors === 0, ...result });
     } catch (err) {
         console.error('[cron] sync failed:', err.message);
@@ -47,6 +47,7 @@ app.get('/api/cron/sync', async (req, res) => {
 app.use(requireAuth);               // everything below needs a valid session
 app.use(express.json({ limit: '50kb' }));
 app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy}));
+require('../security/onboarding').mountInviteRoutes(app);
 app.use((req,res,next)=>{
     const restricted=req.path.startsWith('/connect')||req.path==='/oauth2callback'||req.path==='/api/sync/gmail';
     if(restricted&&!['owner','admin'].includes(req.workspace?.role))return res.status(403).json({error:'Workspace administrator required'});
@@ -54,8 +55,7 @@ app.use((req,res,next)=>{
 });
 
 // Manual Gmail sync is session-authenticated and same-origin only. Never expose CRON_SECRET to the browser.
-let manualSyncInFlight = null;
-let manualSyncLastStartedAt = 0;
+const manualSyncByWorkspace = new Map();
 app.post('/api/sync/gmail', async (req, res) => {
     const origin = req.get('origin');
     let sameOrigin = false;
@@ -63,21 +63,25 @@ app.post('/api/sync/gmail', async (req, res) => {
     if (!sameOrigin) {
         return res.status(403).json({ error: 'Request origin not allowed.' });
     }
-    if (manualSyncInFlight) return res.status(409).json({ error: 'Gmail sync is already running.' });
-    if (Date.now() - manualSyncLastStartedAt < 15000) {
+    const workspaceId=req.workspace.id;
+    const syncState=manualSyncByWorkspace.get(workspaceId)||{inFlight:null,lastStarted:0};
+    if (syncState.inFlight) return res.status(409).json({ error: 'Gmail sync is already running.' });
+    if (Date.now() - syncState.lastStarted < 15000) {
         return res.status(429).json({ error: 'Please wait a few seconds before syncing again.' });
     }
 
-    manualSyncLastStartedAt = Date.now();
-    manualSyncInFlight = runGmailSync();
+    syncState.lastStarted=Date.now();
+    syncState.inFlight=runGmailSync();
+    manualSyncByWorkspace.set(workspaceId,syncState);
     try {
-        const result = await manualSyncInFlight;
+        const result = await syncState.inFlight;
         res.json({ ok: result.errors === 0, ...result });
     } catch (err) {
         console.error('[manual-sync] Gmail sync failed:', err.message);
         res.status(500).json({ error: 'Gmail sync failed. Check the server logs.' });
     } finally {
-        manualSyncInFlight = null;
+        syncState.inFlight=null;
+        for(const [key,value] of manualSyncByWorkspace)if(!value.inFlight && Date.now()-value.lastStarted>60000)manualSyncByWorkspace.delete(key);
     }
 });
 
