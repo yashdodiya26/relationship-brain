@@ -1,0 +1,10 @@
+{
+  "rewrites": [{ "source": "/(.*)", "destination": "/api" }],
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60,
+      "includeFiles": "src/dashboard/public/**"
+    }
+  },
+  "crons": [{ "path": "/api/cron/sync", "schedule": "0 3 * * *" }]
+}
