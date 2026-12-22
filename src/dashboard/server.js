@@ -46,6 +46,7 @@ app.get('/api/cron/sync', async (req, res) => {
 
 app.use(requireAuth);               // everything below needs a valid session
 app.use(express.json({ limit: '50kb' }));
+require('../routes/businessMemory').mountBusinessMemory(app,pool);
 app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy}));
 require('../security/onboarding').mountInviteRoutes(app);
 app.use((req,res,next)=>{
