@@ -77,3 +77,18 @@ test('progressive metadata still needs exact read-tool schemas: singular alias r
  assert.deepEqual(report,{state:'PROGRESSIVE_REVIEW_REQUIRED',wrappers:[['ZohoMCP_executeTool','',[],0]]});
  assert.equal(decodeDiagnostic('P~'+Buffer.from(JSON.stringify([['PRIVATE_TOOL','',[],0]])).toString('base64url')),null);
 });
+
+test('product review recognizes only exact approved service_name metadata and refuses ambiguous or arbitrary results',()=>{
+ const {readProductReview}=require('../src/zoho/mcpProgressiveReview');
+ const approved={state:'mail_found',serviceName:'mail'};
+ assert.deepEqual(readProductReview({structuredContent:{products:[{service_name:'mail'}]}}),approved);
+ for(const input of [{structuredContent:{service_name:'user@private.test'}},{structuredContent:{service_name:'evil-mail'}},
+   {content:[{type:'text',text:'mail: private data'}]},{structuredContent:{email:'mail'}},
+   {structuredContent:{products:[{service_name:'mail'},{service_name:'ZohoMail'}]}}]){
+    const result=readProductReview(input);assert.equal(result.state,'not_confirmed');assert.equal(result.serviceName,null);
+ }
+ const review=diagnoseImport('IN',[{name:'ZohoMCP_listProducts',inputSchema:{type:'object',properties:{}}}],approved);
+ assert.deepEqual(decodeDiagnostic(encodeDiagnostic(review)),review);
+ assert.equal(encodeDiagnostic({...review,productReview:{state:'mail_found',serviceName:'private@home.test'}}),null);
+ assert.equal(encodeDiagnostic({...review,productReview:{state:'mail_found',serviceName:'mail',secret:'SECRET'}}),null);
+});

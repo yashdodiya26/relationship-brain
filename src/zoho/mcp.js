@@ -3,6 +3,7 @@
 // Public OAuth client registered for the exact production callback. No secret
 // or customer-specific API credentials are used. All network destinations
 // are fixed official Zoho endpoints; callback input never selects a URL.
+const {canListProducts,readProductReview}=require('./mcpProgressiveReview');
 const CLIENT_ID='1000.74OGCXOVDQ7CEELAD7VUSDCCDS433P';
 const REDIRECT_URI='https://relationship-brain-seven.vercel.app/oauth2callback/zoho-mcp';
 const SCOPE='ZohoMCP.tool.execute';
@@ -188,7 +189,7 @@ async function rpcReply(response,id){
     }finally{await reader.cancel();}
 }
 
-async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false}={}){
+async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,reviewProducts=false}={}){
     const cfg=regionConfig(region);
     if(!accessToken(token))throw new ZohoMcpError('ZOHO_MCP_TOKEN');
     const deadline=Date.now()+DISCOVERY_DEADLINE;
@@ -196,7 +197,9 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false}
     async function request(method,id,params={}){
         // No application or provider input can choose a method here. Only the
         // initialization handshake and read-only metadata listing are allowed.
-        if(!['initialize','notifications/initialized','tools/list'].includes(method))throw new ZohoMcpError();
+        const listProducts=reviewProducts&&method==='tools/call'&&params?.name==='ZohoMCP_listProducts'&&
+            params.arguments&&typeof params.arguments==='object'&&!Array.isArray(params.arguments)&&Object.keys(params.arguments).length===0;
+        if(!['initialize','notifications/initialized','tools/list'].includes(method)&&!listProducts)throw new ZohoMcpError();
         const remaining=Math.min(REQUEST_TIMEOUT,deadline-Date.now());
         if(remaining<1)throw new ZohoMcpError('ZOHO_MCP_TIMEOUT');
         const headers={Authorization:'Bearer '+token,Accept:'application/json, text/event-stream','Content-Type':'application/json'};
@@ -243,7 +246,21 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false}
                 if(names.size>MAX_TOOLS)throw new ZohoMcpError('ZOHO_MCP_RESPONSE_LIMIT');
             }
             const next=result.nextCursor;
-            if(next===undefined||next===null||next==='')return [...names.values()];
+            if(next===undefined||next===null||next===''){
+                const tools=[...names.values()];
+                if(!reviewProducts)return tools;
+                let productReview={state:'schema_unverified',serviceName:null};
+                if(canListProducts(tools)){
+                    try{
+                        // Official progressive metadata-only first step. Same
+                        // bounded regional MCP session; no caller-provided
+                        // tool name, no executeTool(s), no mailbox access.
+                        const product=await request('tools/call',1000,{name:'ZohoMCP_listProducts',arguments:{}});
+                        productReview=readProductReview(product);
+                    }catch(_){productReview={state:'unavailable',serviceName:null};}
+                }
+                return {tools,productReview};
+            }
             if(typeof next!=='string'||next.length>1024||/[\u0000-\u001f\u007f]/.test(next)||seenCursors.has(next))
                 throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
             seenCursors.add(next);
@@ -255,5 +272,8 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false}
         throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
     }
 }
-module.exports={regions,CLIENT_ID,REDIRECT_URI,SCOPE,ZohoMcpError,createAuthorizationUrl,exchangeCode,refreshAccessToken,discoverTools};
+function discoverProgressiveProducts(region,token,{fetchImpl=fetch}={}){
+    return discoverTools(region,token,{fetchImpl,includeSchemas:true,reviewProducts:true});
+}
+module.exports={discoverProgressiveProducts,regions,CLIENT_ID,REDIRECT_URI,SCOPE,ZohoMcpError,createAuthorizationUrl,exchangeCode,refreshAccessToken,discoverTools};
 

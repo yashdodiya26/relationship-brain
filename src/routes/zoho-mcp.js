@@ -197,9 +197,10 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
         try{
             const accessToken=await grants.refresh(req.workspace,dc,{fetchImpl,env});
             if(typeof accessToken!=='string'||!accessToken)return finish('review_error');
-            const tools=await protocol.discoverTools(dc,accessToken,{fetchImpl,includeSchemas:true});
+            const review=await protocol.discoverProgressiveProducts(dc,accessToken,{fetchImpl});
+            const tools=review?.tools;
             if(!Array.isArray(tools)||tools.length>1000)return finish('review_error');
-            return finish('reviewed',tools.length,diagnoseImport(dc,tools));
+            return finish('reviewed',tools.length,diagnoseImport(dc,tools,review.productReview));
         }catch(_){
             // No provider error, token or mailbox content leaves the server.
             return finish('review_error');

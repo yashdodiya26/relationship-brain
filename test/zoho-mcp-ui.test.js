@@ -131,3 +131,12 @@ test('saved region offers scoped review POST and result never implies email impo
  const error=await render({result:{status:'review_error',dc:'IN'}});
  assert.match(error.html,/Saved access could not be reviewed/);
 });
+
+test('confirmed progressive service metadata displayed without claiming mailbox data',async()=>{
+ const {diagnoseImport}=require('../src/zoho/mcpDiagnostic');
+ const diagnostic=diagnoseImport('IN',[{name:'ZohoMCP_listProducts',inputSchema:{type:'object',properties:{}}}],{state:'mail_found',serviceName:'ZohoMail'});
+ const res=await render({result:{status:'reviewed',dc:'IN',toolCount:5,diagnostic}});
+ assert.match(res.html,/Mail product service name confirmed: <strong>ZohoMail/);
+ assert.match(res.html,/Specific read tools still need review/);
+ assert.match(res.html,/No mailbox calls were made/);
+});
