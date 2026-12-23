@@ -1,0 +1,22 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {createGrantStore}=require('../src/zoho/mcpGrants');
+const {encodeDiagnostic}=require('../src/zoho/mcpDiagnostic');
+const {REQUIRED_TOOLS}=require('../src/zoho/mcpImportContract');
+const workspace={id:'11111111-1111-4111-8111-111111111111',role:'owner'};
+test('private review persistence rejects raw values, bounds and unscoped writes',async()=>{
+    const calls=[];
+    const pool={currentWorkspace:()=>workspace,systemQuery:async(sql,params)=>{calls.push({sql,params});return {rowCount:1};}};
+    const store=createGrantStore(pool), report=encodeDiagnostic({state:'MISSING_READ_TOOLS',missing:[...REQUIRED_TOOLS],schemaFingerprints:{}});
+    assert.ok(report);
+    await assert.rejects(store.recordReview(workspace,'IN','not a safe diagnostic'));
+    await assert.rejects(store.recordReview({id:'22222222-2222-4222-8222-222222222222',role:'owner'},'IN',report));
+    await assert.rejects(store.recordReview(workspace,'EU',report));
+    assert.equal(calls.length,0);
+    await store.recordReview(workspace,'IN',report);
+    assert.match(calls[0].sql,/organization_id=\$1 AND region=\$2 AND refresh_token_enc IS NOT NULL/);
+    assert.deepEqual(calls[0].params,[workspace.id,'IN',report]);
+    const removed=createGrantStore({...pool,systemQuery:async()=>({rowCount:0})});
+    await assert.rejects(removed.recordReview(workspace,'IN',report),/Grant removed/);
+});

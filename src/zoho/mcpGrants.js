@@ -53,7 +53,7 @@ function createGrantStore(pool,{cipher=crypto}={}){
         // authorization removed by a concurrent disconnect or newer consent.
         const result=await pool.systemQuery(
             `UPDATE rb_private.zoho_mcp_grants
-               SET refresh_token_enc=$3,refresh_verified_at=now(),consent_nonce_hash=NULL,consent_expires_at=NULL
+               SET refresh_token_enc=$3,refresh_verified_at=now(),consent_nonce_hash=NULL,consent_expires_at=NULL,review_report=NULL,reviewed_at=NULL
                WHERE organization_id=$1 AND region=$2 AND consent_nonce_hash=$4 AND consent_expires_at>now()`,
             [id,region,encrypted,nonceHash(nonce)]);
         if(result.rowCount!==1)throw Error('Grant intent expired or revoked');
@@ -76,6 +76,17 @@ function createGrantStore(pool,{cipher=crypto}={}){
             return next.accessToken;
         });
     }
+    // Metadata-only engineering review, never token, mailbox identity or content.
+    async function recordReview(workspace,region,encodedReport){
+        const id=workspaceId(pool,workspace);validateRegion(region);
+        const {decodeDiagnostic,encodeDiagnostic}=require('./mcpDiagnostic');
+        if(typeof encodedReport!=='string'||encodedReport.length>3500||!encodedReport||
+            encodeDiagnostic(decodeDiagnostic(encodedReport))!==encodedReport)throw Error('Invalid review report');
+        const result=await pool.systemQuery(
+            `UPDATE rb_private.zoho_mcp_grants SET review_report=$3,reviewed_at=now()
+               WHERE organization_id=$1 AND region=$2 AND refresh_token_enc IS NOT NULL`,[id,region,encodedReport]);
+        if(result.rowCount!==1)throw Error('Grant removed');
+    }
     async function list(workspace){
         const id=workspaceId(pool,workspace);
         const {rows}=await pool.systemQuery(
@@ -86,6 +97,6 @@ function createGrantStore(pool,{cipher=crypto}={}){
         const id=workspaceId(pool,workspace);validateRegion(region);
         await pool.systemQuery('DELETE FROM rb_private.zoho_mcp_grants WHERE organization_id=$1 AND region=$2',[id,region]);
     }
-    return {preflight,begin,save,list,clear,refresh};
+    return {preflight,begin,save,list,clear,refresh,recordReview};
 }
 module.exports={createGrantStore};
