@@ -1,10 +1,24 @@
 {
-  "routes": [{ "src": "/(.*)", "dest": "/api/index.js" }],
+  "routes": [
+    {
+      "src": "/(.*)",
+      "dest": "/api/index.js"
+    }
+  ],
   "functions": {
     "api/index.js": {
       "maxDuration": 60,
       "includeFiles": "src/dashboard/public/**"
     }
   },
-  "crons": [{ "path": "/api/cron/sync", "schedule": "0 3 * * *" }]
+  "crons": [
+    {
+      "path": "/api/cron/sync",
+      "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/cron/zoho",
+      "schedule": "30 3 * * *"
+    }
+  ]
 }
