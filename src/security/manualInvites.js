@@ -46,12 +46,12 @@ async function acceptManualInvitation(pool, identity, token) {
         await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[identity.issuer+':'+identity.subject]);
         const membership=await db.query('SELECT organization_id FROM rb_private.organization_members WHERE identity_issuer=$1 AND identity_subject=$2',[identity.issuer,identity.subject]);
         if(membership.rows.length)return false;
-        const {rows}=await db.query("SELECT id,organization_id,role FROM rb_private.workspace_invitations WHERE token_hash=$1 AND email=$2 AND accepted_at IS NULL AND expires_at > now() AND role='admin' FOR UPDATE",[manualDigest(token),normalizedEmail(identity.email)]);
+        const {rows}=await db.query("SELECT id,organization_id,role FROM rb_private.workspace_invitations WHERE token_hash=$1 AND email=$2 AND accepted_at IS NULL AND expires_at > clock_timestamp() AND role='admin' FOR UPDATE",[manualDigest(token),normalizedEmail(identity.email)]);
         if(rows.length!==1||!activeRole(rows[0].role))return false;
         const invite=rows[0];
         // Recheck validity when consuming. Mutation and membership creation are
         // in the same transaction; a failed insert rolls back acceptance.
-        const updated=await db.query('UPDATE rb_private.workspace_invitations SET accepted_at=now() WHERE id=$1 AND accepted_at IS NULL AND expires_at > now()',[invite.id]);
+        const updated=await db.query('UPDATE rb_private.workspace_invitations SET accepted_at=now() WHERE id=$1 AND accepted_at IS NULL AND expires_at > clock_timestamp()',[invite.id]);
         if(updated.rowCount!==1)return false;
         await db.query('INSERT INTO rb_private.organization_members(organization_id,identity_issuer,identity_subject,role) VALUES($1,$2,$3,$4)',[invite.organization_id,identity.issuer,identity.subject,invite.role]);
         return true;

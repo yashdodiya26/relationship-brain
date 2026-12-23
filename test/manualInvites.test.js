@@ -50,9 +50,9 @@ test('acceptance locks verified subject and unexpired, matching-email token befo
     const {calls,pool}=fakePool();
     assert.equal(await acceptManualInvitation(pool,identity,token),true);
     assert.match(calls[0].sql,/pg_advisory_xact_lock/);
-    assert.match(calls[2].sql,/email=\$2 AND accepted_at IS NULL AND expires_at > now\(\) AND role='admin' FOR UPDATE/);
+    assert.match(calls[2].sql,/email=\$2 AND accepted_at IS NULL AND expires_at > clock_timestamp\(\) AND role='admin' FOR UPDATE/);
     assert.deepEqual(calls[2].params,[manualDigest(token),identity.email]);
-    assert.match(calls[3].sql,/accepted_at IS NULL AND expires_at > now\(\)/);
+    assert.match(calls[3].sql,/accepted_at IS NULL AND expires_at > clock_timestamp\(\)/);
     assert.deepEqual(calls[4].params,['workspace-1',identity.issuer,identity.subject,'admin']);
     assert.ok(calls.every(c=>!c.params.includes(token)));
 });
