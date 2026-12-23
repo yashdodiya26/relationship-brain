@@ -3,7 +3,7 @@
 // Public OAuth client registered for the exact production callback. No secret
 // or customer-specific API credentials are used. All network destinations
 // are fixed official Zoho endpoints; callback input never selects a URL.
-const {canListProducts,readProductReview,planMetadataArgs,reviewMailMetadata}=require('./mcpProgressiveReview');
+const {metadataTrace,canListProducts,readProductReview,planMetadataArgs,reviewMailMetadata}=require('./mcpProgressiveReview');
 const CLIENT_ID='1000.74OGCXOVDQ7CEELAD7VUSDCCDS433P';
 const REDIRECT_URI='https://relationship-brain-seven.vercel.app/oauth2callback/zoho-mcp';
 const SCOPE='ZohoMCP.tool.execute';
@@ -220,7 +220,10 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
         const response=await fetchImpl(cfg.resource,{
             method:'POST',redirect:'error',signal:AbortSignal.timeout(remaining),headers,body:JSON.stringify(body)
         });
-        if(!response.ok)throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
+        if(!response.ok){
+            if(metadataCall)console.info('Zoho MCP metadata trace',JSON.stringify({wrapper:params.name,http:response.status}));
+            throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
+        }
         const receivedSession=response.headers?.get?.('mcp-session-id');
         if(receivedSession!==null&&receivedSession!==undefined){
             if(!safeHeader(receivedSession)||(sessionId&&sessionId!==receivedSession))throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
@@ -230,7 +233,14 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
             try{await response.body?.cancel?.();}catch(_){}
             return;
         }
-        return rpcReply(response,id);
+        try{
+            const result=await rpcReply(response,id);
+            if(metadataCall)console.info('Zoho MCP metadata trace',JSON.stringify({wrapper:params.name,...metadataTrace(result)}));
+            return result;
+        }catch(err){
+            if(metadataCall)console.info('Zoho MCP metadata trace',JSON.stringify({wrapper:params.name,rpcFailure:true}));
+            throw err;
+        }
     }
     try{
         const init=await request('initialize',1,{protocolVersion:PROTOCOL_VERSION,capabilities:{},clientInfo:{name:'Relationship Brain',version:'1.0.0'}});

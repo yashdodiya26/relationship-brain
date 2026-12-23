@@ -146,6 +146,36 @@ function metadataObjects(result){
     }
     try{for(const root of roots)scan(root,0);return objects;}catch(_){return null;}
 }
+// Temporary engineering trace only for metadata operations. Never log raw
+// provider messages, account identifiers, tokens, arbitrary values or schemas.
+function metadataTrace(result){
+    const fields=new Set(),readNames=new Set(),groups=new Set(),errors=new Set();
+    const allowedFields=new Set([...IDS,'data','result','results','items','code','status','message','content','text','type','isError','structuredContent','toolIdentifier','tool_identifier','api_name','apiName','group_name','groupName','subgroups','sub_groups','subGroups','parent_group','total','total_count','has_more','hasMore','pagination','next_page','tool_list','feature_list','featureName','display_name','displayName','operation_name','operationName','input','input_schema','parameters']);
+    let nodes=0,arrays=0,objects=0;
+    function scan(v,key='',depth=0){
+        if(++nodes>1200||depth>12)return;
+        if(typeof v==='string'){
+            if(v.length<=65536&&/^[\s]*[\[{]/.test(v)){try{scan(JSON.parse(v),key,depth+1);return;}catch(_){}}
+            if(['tool_name','toolName','name','api_name','apiName','operation_name','operationName','tools','tool_names','toolNames','tool_list'].includes(key)&&
+                /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/.test(v)&&/(?:get|list|search|fetch|retrieve)/i.test(v)&&/(mail|folder|message|account)/i.test(v))readNames.add(v);
+            if(['group','group_name','groupName','feature','feature_name','featureName','groups','name','parent_group'].includes(key)&&
+                /^[A-Za-z][A-Za-z0-9_ -]{0,39}$/.test(v)&&/(mail|folder|message|account|email)/i.test(v))!readNames.has(v)&&groups.add(v);
+            if(['message','text','error'].includes(key)){
+                for(const word of ['invalid','permission','denied','not found','unauthorized','required','unsupported','missing','unknown','failed','group','tool','service','schema','limit','error'])if(v.toLowerCase().includes(word))errors.add(word);
+            }
+            return;
+        }
+        if(Array.isArray(v)){arrays++;for(const x of v.slice(0,100))scan(x,key,depth+1);return;}
+        if(!plainObject(v))return;
+        objects++;
+        for(const [k,x] of Object.entries(v)){
+            if(allowedFields.has(k))fields.add(k);
+            scan(x,k,depth+1);
+        }
+    }
+    scan(result);
+    return {isError:result?.isError===true,fields:[...fields].sort().slice(0,45),readNames:[...readNames].sort().slice(0,25),groups:[...groups].sort().slice(0,15),objects,arrays,errors:[...errors].sort()};
+}
 function readMailTools(result){
     const objects=metadataObjects(result);
     if(!objects)return null;
@@ -368,4 +398,4 @@ function decodeProgressive(encoded){
         return encodeProgressive(report)===encoded?report:null;
     }catch(_){return null;}
 }
-module.exports={WRAPPERS,reviewProgressive,encodeProgressive,decodeProgressive,canListProducts,readProductReview,productReviewValid,planMetadataArgs,reviewMailMetadata,validArgs};
+module.exports={metadataTrace,WRAPPERS,reviewProgressive,encodeProgressive,decodeProgressive,canListProducts,readProductReview,productReviewValid,planMetadataArgs,reviewMailMetadata,validArgs};

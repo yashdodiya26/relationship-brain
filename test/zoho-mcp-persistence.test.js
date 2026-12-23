@@ -352,3 +352,12 @@ test('live wrappers use validated pagination and singular fallback without any e
  assert.equal(review.productReview.mailReview.stage,'schemas_unverified');
  assert.equal(review.productReview.mailReview.schemas.length,1);
 });
+
+test('metadata trace limits provider output to non-mail structural keys and operation-like names',()=>{
+ const {metadataTrace}=require('../src/zoho/mcpProgressiveReview');
+ const trace=metadataTrace({structuredContent:{tools:[{name:'getMailAccounts',description:'PRIVATE_TOKEN'}],groups:['Mail Accounts'],privateValue:'SECRET',message:'invalid secret@example.com',account_id:'1000.private.account'}});
+ assert.deepEqual(trace.readNames,['getMailAccounts']);
+ assert.deepEqual(trace.groups,['Mail Accounts']);
+ assert.deepEqual(trace.errors,['invalid']);
+ assert.doesNotMatch(JSON.stringify(trace),/PRIVATE_TOKEN|SECRET|example.com|1000.private/);
+});
