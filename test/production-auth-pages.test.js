@@ -25,10 +25,10 @@ test('default live login offers email/password, registration and legacy access',
  assert.match(res.body,/action="\/employee\/login"/);assert.match(res.body,/href="\/register"/);assert.match(res.body,/href="\/login\?legacy=1"/);assert.match(res.headers['Content-Security-Policy'],/frame-ancestors 'none'/);
  const legacy=response();h['GET /login']({query:{legacy:'1'}},legacy);assert.match(legacy.body,/action="\/login"/);assert.match(legacy.body,/href="\/register"/);
 });
-test('registration landing opens without submitting credentials while SMTP pending',()=>{
- const h=routes(),res=response();h['GET /register']({},res);
+test('registration landing opens without submitting credentials while SMTP pending',async()=>{
+ const h=routes(),res=response();await h['GET /register']({},res);
  assert.equal(res.code,200);assert.match(res.body,/fieldset disabled/);assert.match(res.body,/email verification is being configured/);assert.doesNotMatch(res.body,/method="post"/);
- const post=response();h['POST /register']({},post);assert.equal(post.code,503);
+ const post=response();await h['POST /register']({},post);assert.equal(post.code,503);
 });
 test('legacy fallback remains accessible when account authentication is disabled',()=>{
  process.env.EMPLOYEE_AUTH_ENABLED='false';const h=routes(),res=response();h['GET /login']({query:{}},res);assert.match(res.body,/action="\/login"/);

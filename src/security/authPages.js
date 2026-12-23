@@ -92,7 +92,7 @@ const getPage=(page,options)=>{
         case 'onboard':
             return {title:'Finish company setup',description:'Already verified your email? Sign in with your verified account to finish creating your company.',body:`
             <form method="post" action="/onboard">${company}${email}${current}<button class="action" type="submit">Finish setup</button></form>
-            <p class="footnote">Joining another company? Open the secure invitation link from its owner.</p>
+            <p class="footnote">Joining another company? Open the secure invitation link from its owner, or <a class="text-link" href="/onboard?join=1">enter your invitation code</a>.</p>
             <p class="footnote">${signInLink}${o.registrationEnabled?` · <a class="text-link" href="/register">Create an account</a>`:''}</p>`};
         case 'confirm':
             return {title:'Verifying your email',description:'We are checking your verification link before activating your workspace.',body:`

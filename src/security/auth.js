@@ -242,10 +242,6 @@ function mountRecoveryRoutes(app,express) {
 
 function mountAuthRoutes(app, express) {
     mountRecoveryRoutes(app,express);
-    // UI-only release: real public signup must wait for verified multi-recipient SMTP
-    // and the tested onboarding release. Do not fall through to the retired signup.
-    app.get('/register',(req,res)=>sendAuthPage(res,'registration-pending'));
-    app.post('/register',(req,res)=>sendAuthPage(res,'registration-pending',{status:503}));
     require('./onboarding').mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBucket});
     app.get('/healthz', (req, res) => res.json({ ok: true }));
     app.get('/login', (req,res)=>employeeConfig()&&req.query?.legacy!=='1'?workspaceLoginPage(res):legacyLoginPage(res));
