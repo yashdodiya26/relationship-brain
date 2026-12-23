@@ -1,0 +1,16 @@
+# Zoho Mail OAuth connection (read-only)
+
+Configuration is disabled unless `ZOHO_MAIL_ENABLED=true`, `ZOHO_DC=IN` (India) or `US` (United States), `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET` and canonical HTTPS `PUBLIC_BASE_URL` are present. Use existing dashboard session and token encryption configuration. The DC is fixed server-side; other regions and region changes for an existing connection are not supported in this version.
+
+In the selected Zoho API Console, register a server-based OAuth application and the exact authorized redirect URI `<PUBLIC_BASE_URL>/oauth2callback/zoho`. The workspace owner/admin starts connection through the existing Integration Settings (same-origin POST). The callback requires the original valid authenticated session, a signed expiring browser state cookie and the same workspace and DC. It refuses a region mismatch. Grant read access only to account, folder and message information; the integration cannot send or modify Zoho mail. Only one unambiguous native, active, verified primary mailbox is connected per consent. Additional mailboxes require separate authorization and no shared/external mailbox is automatically connected.
+
+The callback encrypts the refresh token with the existing AES-256-GCM token helper. It does not store authorization codes, raw access tokens or plaintext refresh tokens. The existing `email_accounts` columns `dc` and `provider_account_id` store the chosen region and opaque account ID. Cross-workspace conflicts fail closed; reconnect or disconnect during active sync is refused. Disconnect deletes only the scoped Zoho account row and attempts remote refresh-token revocation; owners can additionally revoke Connected Apps access in Zoho.
+
+Verified documentation:
+- [Server app authorization code](https://www.zoho.com/developer/oauth/web-server-apps/get-authorization-code.html)
+- [Access token](https://www.zoho.com/developer/oauth/web-server-apps/get-access-token.html) and [refresh token](https://www.zoho.com/developer/oauth/web-server-apps/refresh-access-token.html)
+- [Mail API regions](https://www.zoho.com/mail/help/api/getting-started-with-api.html)
+- [Account metadata](https://www.zoho.com/mail/help/api/get-all-users-accounts.html), [read folders](https://www.zoho.com/mail/help/api/get-all-folder-details.html), [read messages](https://www.zoho.com/mail/help/api/get-emails-list.html)
+- [Token revocation](https://www.zoho.com/developer/oauth/revoke-oauth-token.html)
+
+Provider, route and state tests use mocks; do not enable the flag until a controlled verified mailbox completes actual OAuth, mailbox selection, sync, reconnect, disconnect, and tenant-scope tests. No live credentials, account access or production writes were used during implementation.
