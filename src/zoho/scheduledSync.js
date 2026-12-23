@@ -41,7 +41,7 @@ async function runScheduledZohoSync(pool,deps={}){
         for(const key of ['fetched','imported','duplicates','skipped','errors'])result[key]=stats[key]||0;
         result.pending=stats.pending?1:0;
     }catch(err){
-        if(err?.status===409)result.busy=1;
+        if(err?.code==='ZOHO_BUSY')result.busy=1;
         else result.errors=1;
     }
     return result;
