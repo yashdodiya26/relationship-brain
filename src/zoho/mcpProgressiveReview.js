@@ -72,7 +72,7 @@ function validArgs(schema,args,depth=0){
     }
     return Object.keys(args).every(k=>Object.hasOwn(schema.properties,k)&&matches(schema.properties[k],args[k]));
 }
-function planMetadataArgs(tools,name,serviceName,toolNames=[]){
+function planMetadataArgs(tools,name,serviceName,toolNames=[],options={}){
     if(!['ZohoMCP_getFeatures','ZohoMCP_listTools','ZohoMCP_getSchema'].includes(name)||
        !MAIL_SERVICE_NAMES.includes(serviceName)||!Array.isArray(tools))return null;
     const matches=tools.filter(tool=>tool?.name===name);
@@ -91,7 +91,16 @@ function planMetadataArgs(tools,name,serviceName,toolNames=[]){
     const serviceRule=target.properties[serviceKey];
     if(!['string','array'].includes(serviceRule?.type))return null;
     const args={[serviceKey]:serviceRule.type==='array'?[serviceName]:serviceName};
-    if(name==='ZohoMCP_listTools'&&(target.required??[]).includes('page'))args.page=1;
+    if(name==='ZohoMCP_listTools'){
+        if(options.page!==undefined){
+            if(!Number.isInteger(options.page)||options.page<1||options.page>3||!Object.hasOwn(target.properties,'page'))return null;
+            args.page=options.page;
+        }else if((target.required??[]).includes('page'))args.page=1;
+        if(options.pageSize!==undefined){
+            if(![25,50,100].includes(options.pageSize)||!Object.hasOwn(target.properties,'page_size'))return null;
+            args.page_size=options.pageSize;
+        }
+    }
     if(name==='ZohoMCP_getSchema'){
         if(!Array.isArray(toolNames)||!toolNames.length||toolNames.length>REQUIRED_TOOLS.length||
            new Set(toolNames).size!==toolNames.length||toolNames.some(v=>!REQUIRED_TOOLS.includes(v)))return null;
@@ -100,7 +109,7 @@ function planMetadataArgs(tools,name,serviceName,toolNames=[]){
         const arrays=['tool_names','toolNames'].filter(k=>Object.hasOwn(target.properties,k));
         const singles=['tool_name','toolName'].filter(k=>Object.hasOwn(target.properties,k));
         if(arrays.length>1||singles.length>1)return null;
-        for(const key of [...arrays,...singles]){
+        for(const key of options.singular?[...singles]:[...arrays,...singles]){
             const rule=target.properties[key];
             const value=rule?.type==='array'?toolNames:rule?.type==='string'&&toolNames.length===1?toolNames[0]:null;
             if(value===null)continue;
@@ -126,10 +135,14 @@ function metadataObjects(result){
     let count=0;const objects=[];
     function scan(value,depth){
         if(++count>3000||depth>16)throw Error('Bounded metadata review');
+        if(typeof value==='string'&&value.length<=65536&&/^[\s]*[\[{]/.test(value)){
+            let parsed;try{parsed=JSON.parse(value);}catch(_){return;}
+            scan(parsed,depth+1);return;
+        }
         if(Array.isArray(value)){for(const v of value)scan(v,depth+1);return;}
         if(!plainObject(value))return;
         objects.push(value);
-        for(const v of Object.values(value))if(v&&typeof v==='object')scan(v,depth+1);
+        for(const v of Object.values(value))if(v&&typeof v==='object'||typeof v==='string')scan(v,depth+1);
     }
     try{for(const root of roots)scan(root,0);return objects;}catch(_){return null;}
 }
@@ -141,7 +154,7 @@ function readMailTools(result){
         for(const k of ['tool_name','toolName','name'])if(REQUIRED_TOOLS.includes(item[k]))names.add(item[k]);
         // A conventional tools[] list may contain bare names or tool objects;
         // no arbitrary result content or names survive.
-        for(const k of ['tools','tool_names','toolNames'])if(Array.isArray(item[k]))for(const tool of item[k]){
+        for(const k of ['tools','tool_names','toolNames','data','result','items'])if(Array.isArray(item[k]))for(const tool of item[k]){
             const name=typeof tool==='string'?tool:tool?.name??tool?.tool_name??tool?.toolName;
             if(REQUIRED_TOOLS.includes(name))names.add(name);
         }
@@ -180,10 +193,30 @@ async function reviewMailMetadata(tools,serviceName,call){
     try{
         if(!metadataObjects(await call('ZohoMCP_getFeatures',features)))return {...review,stage:'metadata_error'};
         review.stage='tools_unverified';
-        const list=planMetadataArgs(tools,'ZohoMCP_listTools',serviceName);
+        let list=planMetadataArgs(tools,'ZohoMCP_listTools',serviceName);
         if(!list)return review;
-        const names=readMailTools(await call('ZohoMCP_listTools',list));
-        if(!names)return {...review,stage:'metadata_error'};
+        // Ask for one explicit, larger first page when the exact advertised
+        // constraints permit it; no guessed group names nor mailbox calls.
+        let pageSize;
+        for(const size of [100,50,25]){
+            const planned=planMetadataArgs(tools,'ZohoMCP_listTools',serviceName,[],{page:1,pageSize:size});
+            if(planned){list=planned;pageSize=size;break;}
+        }
+        const first=readMailTools(await call('ZohoMCP_listTools',list));
+        if(!first)return {...review,stage:'metadata_error'};
+        let names=first;
+        // Additional pages only when we got at least one exact read tool
+        // already and need others; request budget remains capped.
+        if(pageSize&&names.length>0&&names.length<REQUIRED_TOOLS.length){
+            for(const page of [2,3]){
+                const next=planMetadataArgs(tools,'ZohoMCP_listTools',serviceName,[],{page,pageSize});
+                if(!next)break;
+                const found=readMailTools(await call('ZohoMCP_listTools',next));
+                if(!found||!found.some(n=>!names.includes(n)))break;
+                names=REQUIRED_TOOLS.filter(n=>names.includes(n)||found.includes(n));
+                if(names.length===REQUIRED_TOOLS.length)break;
+            }
+        }
         review={stage:'tools_incomplete',tools:names,schemas:[]};
         // ListTools may paginate by provider-defined groups. getSchema is a
         // read-only metadata operation for the exact documented read names;
@@ -193,12 +226,19 @@ async function reviewMailMetadata(tools,serviceName,call){
         let args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,requested);
         review.stage='schemas_unverified';
         if(args){
-            const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),requested);
-            if(!rows)return {...review,stage:'metadata_error'};
-            review.schemas=rows;
-        }else{
-            for(const name of requested){
-                args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,[name]);
+            try{
+                const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),requested);
+                if(rows)review.schemas=rows;
+            }catch(_){}
+        }
+        if(!review.schemas.length){
+            // The provider offers singular as well as plural. Try the fixed
+            // documented getMailAccounts schema once if the batch is absent.
+            // When singular is the only supported format, keep the original
+            // bounded five-name discovery path.
+            const fallback=args?[requested[0]]:requested;
+            for(const name of fallback){
+                args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,[name],{singular:true});
                 if(!args)return review;
                 const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),[name]);
                 if(!rows)return {...review,stage:'metadata_error'};

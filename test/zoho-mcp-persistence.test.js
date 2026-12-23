@@ -312,3 +312,43 @@ test('live dual schema selectors query exact documented names when listing is in
  assert.equal(review.stage,'schemas_discovered');
  assert.equal(review.schemas.length,5);
 });
+
+test('live wrappers use validated pagination and singular fallback without any execution',async()=>{
+ const {REQUIRED_TOOLS}=require('../src/zoho/mcpImportContract');
+ const object=(properties,required)=>({type:'object',properties,required});
+ const service={type:'string'};
+ const wrap=(properties,required)=>object({query_params:object(properties,required)},['query_params']);
+ const tools=[
+   {name:'ZohoMCP_listProducts',inputSchema:object({},[])},
+   {name:'ZohoMCP_getFeatures',inputSchema:wrap({service_name:service},['service_name'])},
+   {name:'ZohoMCP_listTools',inputSchema:wrap({service_name:service,page:{type:'integer',minimum:1},page_size:{type:'integer',minimum:1,maximum:50}},['service_name'])},
+   {name:'ZohoMCP_getSchema',inputSchema:wrap({service_name:service,tool_name:{type:'string'},tool_names:{type:'array',items:{type:'string'}}},['service_name'])},
+   {name:'ZohoMCP_executeTool',inputSchema:object({},[])}
+ ];
+ const calls=[],review=await protocol.discoverProgressiveProducts('IN','mock.token',{fetchImpl:async(_url,opts)=>{
+    const body=JSON.parse(opts.body);
+    if(body.method==='notifications/initialized')return new Response(null,{status:202});
+    let result;
+    if(body.method==='initialize')result={protocolVersion:'2025-03-26',capabilities:{tools:{}}};
+    else if(body.method==='tools/list')result={tools};
+    else{
+        const {name,arguments:args}=body.params;calls.push(body.params);
+        if(name==='ZohoMCP_listProducts')result={structuredContent:{products:[{service_name:'ZohoMail'}]}};
+        else if(name==='ZohoMCP_getFeatures')result={structuredContent:{features:[]}};
+        else if(name==='ZohoMCP_listTools'){
+            assert.equal(args.query_params.page_size,50);
+            const names=args.query_params.page===1?[REQUIRED_TOOLS[0]]:REQUIRED_TOOLS.slice(1);
+            result={structuredContent:{data:JSON.stringify({items:names.map(name=>({name}))})}};
+        }else if(name==='ZohoMCP_getSchema'){
+            if(args.query_params.tool_names)result={isError:true,content:[]};
+            else if(args.query_params.tool_name===REQUIRED_TOOLS[0])result={structuredContent:{tool_name:REQUIRED_TOOLS[0],schema:object({},[])}};
+            else throw Error('Unexpected tool name');
+        }else throw Error('Unknown tool called');
+    }
+    return json({jsonrpc:'2.0',id:body.id,result});
+ }});
+ assert.deepEqual(calls.map(c=>c.name),['ZohoMCP_listProducts','ZohoMCP_getFeatures','ZohoMCP_listTools','ZohoMCP_listTools','ZohoMCP_getSchema','ZohoMCP_getSchema']);
+ assert.deepEqual(review.productReview.mailReview.tools,REQUIRED_TOOLS);
+ assert.equal(review.productReview.mailReview.stage,'schemas_unverified');
+ assert.equal(review.productReview.mailReview.schemas.length,1);
+});

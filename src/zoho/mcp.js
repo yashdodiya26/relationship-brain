@@ -205,7 +205,8 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
         if(reviewProducts&&method==='tools/call'&&metadataNames.includes(params?.name)&&confirmedService&&reviewedTools){
             const args=params?.arguments?.query_params??params?.arguments;
             const toolNames=args?.tool_names??args?.toolNames??args?.tool_name??args?.toolName;
-            planned=planMetadataArgs(reviewedTools,params.name,confirmedService,typeof toolNames==='string'?[toolNames]:toolNames??[]);
+            const singular=Object.hasOwn(args??{},'tool_name')||Object.hasOwn(args??{},'toolName');
+            planned=planMetadataArgs(reviewedTools,params.name,confirmedService,typeof toolNames==='string'?[toolNames]:toolNames??[],{page:args?.page,pageSize:args?.page_size,singular});
         }
         const metadataCall=planned!==null&&JSON.stringify(planned)===JSON.stringify(params.arguments);
         if(!['initialize','notifications/initialized','tools/list'].includes(method)&&!listProducts&&!metadataCall)throw new ZohoMcpError();
