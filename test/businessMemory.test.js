@@ -7,9 +7,11 @@ const ws={id:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',role:'owner'};
 test('arbitrary date range and ranked keyword extraction',()=>{
     assert.deepEqual(validateSearch({question:'Show delivery quotation delivery',from:'2020-01-01',to:'2020-02-29'}).terms,['delivery','quotation']);
     assert.equal(validateSearch({question:'show all',customerId:'7'}).customerId,7);
+    assert.equal(validateSearch({question:'delivery',channel:'gmail'}).channel,'gmail');
+    assert.equal(validateSearch({question:'delivery',channel:''}).channel,null);
 });
 test('rejects invalid dates, invalid IDs and vacuous search',()=>{
-    for(const body of [{question:'abc',from:'2021-02-29'},{question:'abc',from:'2024-01-02',to:'2024-01-01'},{question:'abc',customerId:'oops'},{question:'show all'},{question:'x'.repeat(501)}])assert.throws(()=>validateSearch(body),MemoryInputError);
+    for(const body of [{question:'abc',from:'2021-02-29'},{question:'abc',from:'2024-01-02',to:'2024-01-01'},{question:'abc',customerId:'oops'},{question:'abc',customerId:'1.0'},{question:'abc',channel:'sms'},{question:'show all'},{question:'x'.repeat(501)}])assert.throws(()=>validateSearch(body),MemoryInputError);
 });
 test('requires matching workspace and owner/admin',()=>{
     assert.equal(canRead(ws,ws),true);
@@ -20,8 +22,10 @@ test('requires matching workspace and owner/admin',()=>{
 test('retrieves only in tenant context, parameterizes query, returns stored citation',async()=>{
     let call;
     const pool={currentWorkspace:()=>ws,query:async(sql,params)=>{call={sql,params};return {rows:[{id:42,score:1,channel:'gmail',excerpt:'Delivery next week'}]}}};
-    const result=await searchMemory(pool,ws,{question:"delivery ' OR 1=1 --"});
+    const result=await searchMemory(pool,ws,{question:"delivery ' OR 1=1 --",channel:'gmail',customerId:7});
     assert.equal(call.params[0],ws.id);
+    assert.deepEqual(call.params.slice(4),[7,'gmail']);
+    assert.ok(SEARCH_SQL.includes('m.channel=$6'));
     assert.equal(call.sql,SEARCH_SQL);
     assert.ok(!call.sql.includes("delivery ' OR"));
     assert.equal(result.mode,'evidence-only');
