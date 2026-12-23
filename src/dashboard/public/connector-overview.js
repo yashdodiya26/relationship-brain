@@ -1,5 +1,10 @@
 'use strict';
 (function(root){
+    const syncDate=new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short',hour:'numeric',minute:'2-digit',hour12:true});
+    function syncTime(account){
+        const value=account?.last_sync_at;
+        return typeof value==='string'&&value.trim()&&Number.isFinite(Date.parse(value))?Date.parse(value):null;
+    }
     function state(accounts,configured=true) {
         if(!Array.isArray(accounts)||typeof configured!=='boolean') return {text:'Connection unavailable',action:'Manage',quick:false};
         if(!configured)return {text:'Not available yet · workspace setup pending',action:'View connection',quick:false};
@@ -8,8 +13,13 @@
         if(accounts.some(a=>a?.busy===true))return {text:'Syncing mailbox…',action:'Manage',quick:false};
         if(active.length!==accounts.length||accounts.some(a=>a?.sync_error))return {text:'Needs attention · check mailbox',action:'Review',quick:false};
         const count=active.length;
-        if(active.every(a=>!a.last_sync_at))return {text:count+' connected · first import pending',action:'Manage',quick:false};
-        return {text:count+' connected mailbox'+(count===1?'':'es'),action:'Manage',quick:false};
+        const times=active.map(syncTime);
+        const pending=times.filter(t=>t===null).length;
+        if(pending===count)return {text:count+' connected · first import pending',action:'Manage',quick:false};
+        const label=count+' connected mailbox'+(count===1?'':'es');
+        if(pending)return {text:label+' · '+pending+' first import'+(pending===1?'':'s')+' pending',action:'Manage',quick:false};
+        const oldest=Math.min(...times);
+        return {text:label+' · '+(count===1?'Last sync: ':'Oldest last sync: ')+syncDate.format(new Date(oldest))+' IST',action:'Manage',quick:false};
     }
     function createController(doc,fetcher,now=Date.now) {
         let epoch=0,last=-Infinity,busy=false;
