@@ -46,6 +46,8 @@ app.get('/api/cron/sync', async (req, res) => {
     }
 });
 
+require('../zoho/scheduledSync').mountZohoScheduledSync(app,pool);
+
 app.use(requireAuth);               // everything below needs a valid session
 app.use(express.json({ limit: '50kb' }));
 require('../routes/businessMemory').mountBusinessMemory(app,pool);
