@@ -1,6 +1,7 @@
 // Minimal, dependency-free login for the dashboard: one shared password -> signed, expiring session cookie.
 const crypto = require('crypto');
 const pool = require('../db/pool');
+const {sendAuthPage}=require('./authPages');
 
 const COOKIE = 'rb_session';
 const EMPLOYEE_COOKIE = 'rb_employee_access';
@@ -151,16 +152,11 @@ function requireSameOriginForWrites(req,res,next) {
     return reject('missing_origin','Request origin required');
 }
 
-function loginPage(error) {
-    return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Relationship Brain - Login</title>
-<style>body{font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;background:#f4f5f7;margin:0}
-form{background:#fff;padding:32px;border-radius:12px;box-shadow:0 2px 12px #0001;width:320px}
-h1{font-size:20px;margin:0 0 16px}input,button{width:100%;padding:10px;font-size:15px;box-sizing:border-box;margin-top:10px}
-button{background:#1a73e8;color:#fff;border:0;border-radius:6px;cursor:pointer}.err{color:#c62828;font-size:14px;margin-top:8px}</style></head>
-<body><form method="post" action="/login"><h1>Relationship Brain</h1>
-<input type="password" name="password" placeholder="Password" autofocus required>
-<button type="submit">Login</button>${error ? `<div class="err">${error}</div>` : ''}</form></body></html>`;
+function legacyLoginPage(res,error,status=200){
+    return sendAuthPage(res,'legacy',{error,status,employeeEnabled:!!employeeConfig(),showRegistration:true});
+}
+function workspaceLoginPage(res,error,status=200){
+    return sendAuthPage(res,'login',{error,status,showRegistration:true,setupEnabled:process.env.WORKSPACE_ONBOARDING_ENABLED==='true'});
 }
 
 
@@ -246,9 +242,13 @@ function mountRecoveryRoutes(app,express) {
 
 function mountAuthRoutes(app, express) {
     mountRecoveryRoutes(app,express);
+    // UI-only release: real public signup must wait for verified multi-recipient SMTP
+    // and the tested onboarding release. Do not fall through to the retired signup.
+    app.get('/register',(req,res)=>sendAuthPage(res,'registration-pending'));
+    app.post('/register',(req,res)=>sendAuthPage(res,'registration-pending',{status:503}));
     require('./onboarding').mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBucket});
     app.get('/healthz', (req, res) => res.json({ ok: true }));
-    app.get('/login', (req, res) => res.type('html').send(loginPage('')));
+    app.get('/login', (req,res)=>employeeConfig()&&req.query?.legacy!=='1'?workspaceLoginPage(res):legacyLoginPage(res));
     app.post('/login', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
         const bucket=loginBucket(req.ip);
         try {
@@ -256,7 +256,7 @@ function mountAuthRoutes(app, express) {
             await pool.systemQuery("DELETE FROM rb_private.login_attempts WHERE reset_at < now()-interval '1 day'");
             if(await countAttempt(bucket)>5) {
                 await auditSecurityEvent('login_throttled');
-                return res.status(429).type('html').send(loginPage('Too many attempts. Try again in 15 minutes.'));
+                return legacyLoginPage(res,'Too many attempts. Try again in 15 minutes.',429);
             }
             const expected=process.env.DASHBOARD_PASSWORD||'';
             if(expected && safeEqual(req.body.password||'',expected)) {
@@ -267,16 +267,16 @@ function mountAuthRoutes(app, express) {
                 return res.redirect('/');
             }
             await auditSecurityEvent('login_failure');
-            return res.status(401).type('html').send(loginPage('Incorrect password.'));
+            return legacyLoginPage(res,'Incorrect password.',401);
         } catch(err) {
             console.error('[security] login protection unavailable:',err.code||'unknown');
-            return res.status(503).type('html').send(loginPage('Login temporarily unavailable. Try again shortly.'));
+            return legacyLoginPage(res,'Login temporarily unavailable. Try again shortly.',503);
         }
     });
     // Disabled by default; requires explicit configuration and a verified membership.
     app.get('/employee/login',(req,res)=>{
         if(!employeeConfig())return res.sendStatus(404);
-        res.type('html').send('<!doctype html><html><meta charset="utf-8"><title>Employee login</title><body><h1>Relationship Brain employee login</h1><form method="post"><label>Email <input type="email" name="email" required autocomplete="username"></label><label>Password <input type="password" name="password" required autocomplete="current-password"></label><button>Sign in</button></form><p><a href="/employee/forgot-password">Forgot or set password?</a></p></body></html>');
+        return workspaceLoginPage(res);
     });
     app.post('/employee/login',express.urlencoded({extended:false,limit:'4kb'}),async(req,res)=>{
         const cfg=employeeConfig();
@@ -288,10 +288,10 @@ function mountAuthRoutes(app, express) {
                 body:JSON.stringify({email:String(req.body.email||''),password:String(req.body.password||'')}),
                 signal:AbortSignal.timeout(6000)
             });
-            if(!response.ok)return res.status(401).type('html').send('Sign-in failed. <a href="/employee/login">Try again</a> or <a href="/employee/forgot-password">set/reset your password</a>.');
+            if(!response.ok)return workspaceLoginPage(res,'Sign-in failed. Check your email and password.',401);
             const data=await response.json();
             const workspace=await verifiedMembership(data.access_token);
-            if(!workspace)return res.status(403).send('No verified workspace membership.');
+            if(!workspace)return workspaceLoginPage(res,'No verified workspace membership. Contact your administrator.',403);
             const ttl=Math.min(3600,Number(data.expires_in)||0)*1000;
             if(ttl<=0)return res.sendStatus(401);
             await pool.systemQuery("DELETE FROM rb_private.login_attempts WHERE bucket=$1",[loginBucket(req.ip)]);
