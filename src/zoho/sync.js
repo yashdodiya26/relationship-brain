@@ -125,7 +125,7 @@ SELECT EXISTS(SELECT 1 FROM held) AS held, EXISTS(SELECT 1 FROM added) AS import
 async function persistMessage(pool,workspace,account,lease,msg){
     const {rows}=await pool.query(INSERT_SQL,[workspace.id,account.id,lease,externalId(workspace.id,account,msg.remoteId),
         msg.direction,msg.text,msg.subject,msg.messageTs,msg.sender,msg.peer]);
-    if(rows[0]?.held!==true)throw new ZohoSyncError(409,'Zoho sync interrupted by account change or expired lease');
+    if(rows[0]?.held!==true)throw new ZohoSyncError(409,'Zoho sync interrupted by account change or expired lease','ZOHO_BUSY');
     return rows[0].imported===true;
 }
 function pageOffset(state,folder){
@@ -182,12 +182,12 @@ async function syncZohoAccount(pool,workspace,id,deps={}){
         WHERE organization_id=$1 AND id=$2 AND provider='zoho' AND status='active'
         AND (sync_lease_until IS NULL OR sync_lease_until<now())
         RETURNING id,email,provider,dc,provider_account_id,refresh_token_enc,sync_state`,[workspace.id,id,lease]);
-    if(claim.rows.length!==1)throw new ZohoSyncError(409,'Zoho account unavailable, requires reconnect, or is already syncing');
+    if(claim.rows.length!==1)throw new ZohoSyncError(409,'Zoho account unavailable, requires reconnect, or is already syncing','ZOHO_BUSY');
     const account=claim.rows[0];
     const result={fetched:0,imported:0,duplicates:0,skipped:0,errors:0,pending:false,window:'recent_inbox_sent'};
     try{
         if(!numericId(account.provider_account_id)||account.dc!==config.dc||BASES[account.dc]!==config.mailBase)
-            throw new ZohoSyncError(409,'Zoho account requires reconnect');
+            throw new ZohoSyncError(409,'Zoho account requires reconnect','ZOHO_RECONNECT');
         const token=await getZohoAccessToken(account,{env:deps.env,fetchImpl:deps.fetchImpl});
         const api='/api/accounts/'+account.provider_account_id;
         const call=(path,params,timeout)=>getData(config.mailBase,token,api+path,params,deps.fetchImpl||fetch,timeout);
@@ -244,12 +244,12 @@ async function syncZohoAccount(pool,workspace,id,deps={}){
         }
         if(folders.some(folder=>state.zoho[folder.name].start!==1))result.pending=true;
         const finalized=await pool.query("UPDATE email_accounts SET sync_state=$4,last_sync_at=now(),sync_error=$5 WHERE organization_id=$1 AND id=$2 AND provider='zoho' AND sync_lease_id=$3 AND sync_lease_until>now() RETURNING id",[workspace.id,id,lease,state,result.errors?'Zoho history page interrupted; some messages were saved and the cursor was retained. Retry to continue.':null]);
-        if(!finalized.rows.length)throw new ZohoSyncError(409,'Zoho sync interrupted by account change or expired lease');
+        if(!finalized.rows.length)throw new ZohoSyncError(409,'Zoho sync interrupted by account change or expired lease','ZOHO_BUSY');
         return result;
     }catch(err){
         const reconnect=err?.code==='ZOHO_RECONNECT';
         await pool.query("UPDATE email_accounts SET sync_error=$4,status=CASE WHEN $5::boolean THEN 'needs_reconnect' ELSE status END WHERE organization_id=$1 AND id=$2 AND provider='zoho' AND sync_lease_id=$3",[workspace.id,id,lease,reconnect?'Zoho authorization expired. Reconnect required.':'Zoho sync interrupted; retry will re-read the current page. Some messages may already be saved.',reconnect]);
-        if(reconnect)throw new ZohoSyncError(409,'Zoho account requires reconnect');
+        if(reconnect)throw new ZohoSyncError(409,'Zoho account requires reconnect','ZOHO_RECONNECT');
         if(err instanceof ZohoSyncError)throw err;
         throw new ZohoSyncError(502,'Zoho sync interrupted; retry later');
     }finally{
