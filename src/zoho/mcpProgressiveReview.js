@@ -95,12 +95,20 @@ function planMetadataArgs(tools,name,serviceName,toolNames=[]){
     if(name==='ZohoMCP_getSchema'){
         if(!Array.isArray(toolNames)||!toolNames.length||toolNames.length>REQUIRED_TOOLS.length||
            new Set(toolNames).size!==toolNames.length||toolNames.some(v=>!REQUIRED_TOOLS.includes(v)))return null;
-        const keys=['tool_names','toolNames','tool_name','toolName'].filter(k=>Object.hasOwn(target.properties,k));
-        if(keys.length!==1)return null;
-        const key=keys[0],rule=target.properties[key];
-        if(rule?.type==='array')args[key]=toolNames;
-        else if(rule?.type==='string'&&toolNames.length===1)args[key]=toolNames[0];
-        else return null;
+        // Live getSchema advertises both singular and plural optional keys.
+        // Choose the one fixed key supported by the live schema, never both.
+        const arrays=['tool_names','toolNames'].filter(k=>Object.hasOwn(target.properties,k));
+        const singles=['tool_name','toolName'].filter(k=>Object.hasOwn(target.properties,k));
+        if(arrays.length>1||singles.length>1)return null;
+        for(const key of [...arrays,...singles]){
+            const rule=target.properties[key];
+            const value=rule?.type==='array'?toolNames:rule?.type==='string'&&toolNames.length===1?toolNames[0]:null;
+            if(value===null)continue;
+            const candidate={...args,[key]:value};
+            const envelope=nested?{query_params:candidate}:candidate;
+            if(validArgs(schema,envelope))return envelope;
+        }
+        return null;
     }
     const envelope=nested?{query_params:args}:args;
     return validArgs(schema,envelope)?envelope:null;
@@ -130,7 +138,7 @@ function readMailTools(result){
     if(!objects)return null;
     const names=new Set();
     for(const item of objects){
-        for(const k of ['tool_name','toolName'])if(REQUIRED_TOOLS.includes(item[k]))names.add(item[k]);
+        for(const k of ['tool_name','toolName','name'])if(REQUIRED_TOOLS.includes(item[k]))names.add(item[k]);
         // A conventional tools[] list may contain bare names or tool objects;
         // no arbitrary result content or names survive.
         for(const k of ['tools','tool_names','toolNames'])if(Array.isArray(item[k]))for(const tool of item[k]){
@@ -144,14 +152,24 @@ function readMailSchemas(result,expected){
     const objects=metadataObjects(result);
     if(!objects)return null;
     const byName=new Map();
+    function record(name,raw){
+        if(!expected.includes(name))return true;
+        let schema=raw;
+        if(typeof schema==='string'&&schema.length<=32768){try{schema=JSON.parse(schema);}catch(_){return true;}}
+        const row=[name,...shape(schema)];
+        if(!row[1])return true;
+        if(byName.has(name)&&JSON.stringify(byName.get(name))!==JSON.stringify(row))return false;
+        byName.set(name,row);
+        return true;
+    }
     for(const item of objects){
         const name=item.tool_name??item.toolName??item.name;
-        if(!expected.includes(name))continue;
-        const schema=item.inputSchema??item.input_schema??item.schema;
-        const row=[name,...shape(schema)];
-        if(!row[1])continue;
-        if(byName.has(name)&&JSON.stringify(byName.get(name))!==JSON.stringify(row))return null;
-        byName.set(name,row);
+        if(!record(name,item.inputSchema??item.input_schema??item.schema))return null;
+        // Some metadata responses key a schema object by the exact tool name.
+        for(const key of expected)if(Object.hasOwn(item,key)){
+            const value=item[key];
+            if(!record(key,value?.inputSchema??value?.input_schema??value?.schema??value))return null;
+        }
     }
     return REQUIRED_TOOLS.filter(name=>byName.has(name)).map(name=>byName.get(name));
 }
@@ -167,25 +185,30 @@ async function reviewMailMetadata(tools,serviceName,call){
         const names=readMailTools(await call('ZohoMCP_listTools',list));
         if(!names)return {...review,stage:'metadata_error'};
         review={stage:'tools_incomplete',tools:names,schemas:[]};
-        if(!names.length)return review;
-        let args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,names);
+        // ListTools may paginate by provider-defined groups. getSchema is a
+        // read-only metadata operation for the exact documented read names;
+        // request those names even when the first listing is incomplete.
+        // Only actual returned schemas can add names to the result.
+        const requested=[...REQUIRED_TOOLS];
+        let args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,requested);
         review.stage='schemas_unverified';
         if(args){
-            const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),names);
+            const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),requested);
             if(!rows)return {...review,stage:'metadata_error'};
             review.schemas=rows;
         }else{
-            // Singular schema request if explicitly supported. Upper bound is
-            // at most five fixed read tool names, sharing the MCP deadline.
-            for(const name of names){
+            for(const name of requested){
                 args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,[name]);
                 if(!args)return review;
                 const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),[name]);
                 if(!rows)return {...review,stage:'metadata_error'};
                 review.schemas.push(...rows);
+                review.tools=REQUIRED_TOOLS.filter(n=>names.includes(n)||review.schemas.some(row=>row[0]===n));
             }
         }
-        if(names.length===REQUIRED_TOOLS.length&&review.schemas.length===REQUIRED_TOOLS.length)review.stage='schemas_discovered';
+        review.tools=REQUIRED_TOOLS.filter(name=>names.includes(name)||review.schemas.some(row=>row[0]===name));
+        if(review.schemas.length===REQUIRED_TOOLS.length)review.stage='schemas_discovered';
+        else if(review.tools.length<REQUIRED_TOOLS.length)review.stage='tools_incomplete';
         return review;
     }catch(_){return {...review,stage:'metadata_error'};}
 }

@@ -287,3 +287,28 @@ test('nested query metadata fails closed for unknown constraints and mutations',
  const composed=structuredClone(nested);composed.properties.query_params.oneOf=[{}];
  assert.equal(planMetadataArgs([{name:'ZohoMCP_getSchema',inputSchema:composed}],'ZohoMCP_getSchema','ZohoMail',['getMailAccounts']),null);
 });
+
+test('live dual schema selectors query exact documented names when listing is incomplete',async()=>{
+ const {reviewMailMetadata}=require('../src/zoho/mcpProgressiveReview');
+ const {REQUIRED_TOOLS}=require('../src/zoho/mcpImportContract');
+ const object=(properties,required)=>({type:'object',properties,required});
+ const service={type:'string'};
+ const wrap=(properties,required)=>object({query_params:object(properties,required)},['query_params']);
+ const tools=[
+   {name:'ZohoMCP_getFeatures',inputSchema:wrap({service_name:service},['service_name'])},
+   {name:'ZohoMCP_listTools',inputSchema:wrap({service_name:service,groups:{type:'array',items:{type:'string'}}},['service_name'])},
+   {name:'ZohoMCP_getSchema',inputSchema:wrap({service_name:service,tool_name:{type:'string'},tool_names:{type:'array',items:{type:'string'}}},['service_name'])}
+ ];
+ const calls=[];
+ const review=await reviewMailMetadata(tools,'ZohoMail',async(name,args)=>{
+   calls.push([name,args]);
+   if(name==='ZohoMCP_getFeatures')return {structuredContent:{features:[]}};
+   if(name==='ZohoMCP_listTools')return {structuredContent:{tools:[]}};
+   if(name==='ZohoMCP_getSchema')return {structuredContent:{schemas:Object.fromEntries(REQUIRED_TOOLS.map(n=>[n,object({},[])]))}};
+   throw Error('unexpected tool');
+ });
+ assert.deepEqual(calls.at(-1),['ZohoMCP_getSchema',{query_params:{service_name:'ZohoMail',tool_names:[...REQUIRED_TOOLS]}}]);
+ assert.deepEqual(review.tools,REQUIRED_TOOLS);
+ assert.equal(review.stage,'schemas_discovered');
+ assert.equal(review.schemas.length,5);
+});
