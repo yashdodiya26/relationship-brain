@@ -365,7 +365,7 @@ test('metadata trace limits provider output to non-mail structural keys and oper
 test('actual Zoho progressive service names and read groups permit only exact prefixed read schemas',async()=>{
  const {REQUIRED_TOOLS}=require('../src/zoho/mcpImportContract');
  const {planMetadataArgs}=require('../src/zoho/mcpProgressiveReview');
- const names=REQUIRED_TOOLS.map(n=>'ZohoMail_'+n);
+ const names=['ZohoMail_list_accounts','ZohoMail_get_account','ZohoMail_list_folders','ZohoMail_list_mails','ZohoMail_get_mail_plain_content'];
  const object=(properties,required)=>({type:'object',properties,required});
  const wrap=(properties,required)=>object({query_params:object(properties,required)},['query_params']);
  const service={type:'string'};
@@ -398,6 +398,6 @@ test('actual Zoho progressive service names and read groups permit only exact pr
  }});
  assert.equal(review.productReview.mailReview.stage,'schemas_discovered');
  assert.deepEqual(review.productReview.mailReview.tools,REQUIRED_TOOLS);
- assert.equal(planMetadataArgs(tools,'ZohoMCP_getSchema','ZohoMail',['ZohoMail_sendEmail']),null);
+ assert.equal(planMetadataArgs(tools,'ZohoMCP_getSchema','ZohoMail',['ZohoMail_send_mail']),null);
  assert.equal(planMetadataArgs(tools,'ZohoMCP_listTools','ZohoMail',[],{groups:['Message Actions']}),null);
 });

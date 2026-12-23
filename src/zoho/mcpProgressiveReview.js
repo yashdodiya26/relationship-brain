@@ -25,7 +25,16 @@ const TYPE=Object.freeze(['object','array','string','number','integer','boolean'
 const HASH=/^[a-f0-9]{64}$/;
 const MAX_FIELDS=6;
 const MAIL_GROUPS=Object.freeze(['Accounts','Folders','Messages']);
-const wireName=name=>REQUIRED_TOOLS.includes(name)?name:typeof name==='string'&&name.startsWith('ZohoMail_')&&REQUIRED_TOOLS.includes(name.slice(9))?name.slice(9):null;
+// Exact wire names observed from production's read-only group list, mapped
+// to the existing documented semantic operations. No other names are allowed.
+const MAIL_WIRE_NAMES=Object.freeze({
+    getMailAccounts:'ZohoMail_list_accounts',
+    getAccountDetails:'ZohoMail_get_account',
+    getAllFolders:'ZohoMail_list_folders',
+    listEmails:'ZohoMail_list_mails',
+    getMessageContent:'ZohoMail_get_mail_plain_content'
+});
+const wireName=name=>REQUIRED_TOOLS.includes(name)?name:REQUIRED_TOOLS.find(n=>MAIL_WIRE_NAMES[n]===name||'ZohoMail_'+n===name)??null;
 const MAIL_SERVICE_NAMES=Object.freeze(['mail','Mail','ZohoMail','zohomail','Zoho Mail','zoho_mail','ZOHO_MAIL']);
 const PRODUCT_STATES=new Set(['mail_found','not_confirmed','schema_unverified','unavailable']);
 const MAIL_STAGES=new Set(['features_unverified','tools_unverified','tools_incomplete','schemas_unverified','schemas_discovered','metadata_error']);
@@ -193,7 +202,7 @@ function readMailTools(result){
         if(!canonical)return;
         // Prefer the prefixed name returned by the current progressive Zoho
         // endpoint. Both variants are exact fixed read-only catalogue names.
-        if(!names.has(canonical)||name==='ZohoMail_'+canonical)names.set(canonical,name);
+        if(!names.has(canonical)||name===MAIL_WIRE_NAMES[canonical]||name==='ZohoMail_'+canonical&&names.get(canonical)!==MAIL_WIRE_NAMES[canonical])names.set(canonical,name);
     }
     for(const item of objects){
         for(const k of ['tool_name','toolName','name'])add(item[k]);
@@ -230,11 +239,11 @@ function readMailSchemas(result,expected){
     }
     for(const item of objects){
         const name=item.tool_name??item.toolName??item.name;
-        if(!record(name,item.inputSchema??item.input_schema??item.schema))return null;
+        if(!record(name,item.inputSchema??item.input_schema??item.schema??item.parameters))return null;
         // Some metadata responses key a schema object by the exact tool name.
         for(const key of [...expected,...expectedNames])if(Object.hasOwn(item,key)){
             const value=item[key];
-            if(!record(key,value?.inputSchema??value?.input_schema??value?.schema??value))return null;
+            if(!record(key,value?.inputSchema??value?.input_schema??value?.schema??value?.parameters??value))return null;
         }
     }
     return REQUIRED_TOOLS.filter(name=>byName.has(name)).map(name=>byName.get(name));
@@ -281,7 +290,7 @@ async function reviewMailMetadata(tools,serviceName,call){
         // request those names even when the first listing is incomplete.
         // Only actual returned schemas can add names to the result.
         const prefixed=[...aliases.values()].some(n=>n.startsWith('ZohoMail_'))||groups.length>0;
-        const requested=REQUIRED_TOOLS.map(n=>aliases.get(n)??(prefixed?'ZohoMail_'+n:n));
+        const requested=REQUIRED_TOOLS.map(n=>aliases.get(n)??(prefixed?MAIL_WIRE_NAMES[n]:n));
         let args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,requested);
         review.stage='schemas_unverified';
         if(args){
