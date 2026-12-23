@@ -1,5 +1,7 @@
 const crypto=require('node:crypto');
 const pool=require('../db/pool');
+const signup=require('./publicRegistration');
+const {sendAuthPage}=require('./authPages');
 const digest=value=>crypto.createHash('sha256').update(value).digest('hex');
 const emailOf=value=>String(value||'').trim().toLowerCase();
 const validEmail=email=>email.length<=254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -19,7 +21,7 @@ async function verifiedIdentity(cfg,email,password) {
     if(!userResponse.ok)return null;
     const user=await userResponse.json();
     if(!user.id||!user.email_confirmed_at||emailOf(user.email)!==email)return null;
-    return {issuer:cfg.issuer,subject:user.id,email};
+    return {issuer:cfg.issuer,subject:user.id,email,registrationIntent:user.user_metadata?.rb_registration_intent};
 }
 
 async function enroll(identity,company,inviteCode) {
@@ -34,6 +36,9 @@ async function enroll(identity,company,inviteCode) {
             org=rows[0].organization_id;role=rows[0].role;
             await db.query('UPDATE rb_private.workspace_invitations SET accepted_at=now() WHERE id=$1',[rows[0].id]);
         } else {
+            if(!signup.registrationConfigured())return {blocked:true};
+            const preflight=await db.query(signup.PREFLIGHT_SQL);
+            if(preflight.rows.length!==1||preflight.rows[0].ready!==true)return {blocked:true};
             const slug='company-'+crypto.randomUUID();
             const {rows}=await db.query('INSERT INTO organizations(slug,name) VALUES($1,$2) RETURNING id',[slug,company]);
             org=rows[0].id;
@@ -48,32 +53,25 @@ const fields='<label>Email<input type="email" name="email" autocomplete="usernam
 function mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBucket}) {
     const config=()=>enabled()?employeeConfig():null;
     const form=express.urlencoded({extended:false,limit:'5kb'});
-    app.get('/register',(req,res)=>config()?res.type('html').send(page('Create an account','<form method="post">'+fields+'<button>Create account</button></form><p>Verify your email, then create or join a company.</p><a href="/onboard">Already verified?</a>')):res.sendStatus(404));
-    app.post('/register',form,async(req,res)=>{
+    signup.mountPublicRegistration(app,express,{employeeConfig,countAttempt,loginBucket,pool,enroll});
+    app.get('/onboard',async(req,res)=>{
         const cfg=config();if(!cfg)return res.sendStatus(404);
-        const email=emailOf(req.body.email),password=String(req.body.password||'');
-        if(!validEmail(email)||password.length<10||password.length>128)return res.status(400).send('Invalid email or password.');
-        try {
-            if(await countAttempt(loginBucket(req.ip))>5)return res.sendStatus(429);
-            const url=new URL(cfg.base+'/auth/v1/signup');
-            const publicBase=String(process.env.PUBLIC_BASE_URL||'').replace(/\/+$/,'');
-            if(!publicBase.startsWith('https://'))return res.sendStatus(503);
-            url.searchParams.set('redirect_to',publicBase+'/onboard');
-            const response=await fetch(url,{method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},body:JSON.stringify({email,password}),signal:AbortSignal.timeout(8000)});
-            if(!response.ok)return res.status(400).send('Registration unavailable. Check your details or sign in.');
-            return res.type('html').send(page('Verify your email','<p>Check your inbox for the verification email. After verification, continue to company setup.</p><a href="/onboard">Continue</a>'));
-        }catch(err){console.error('[onboarding] signup unavailable:',err.code||'unknown');return res.sendStatus(503);}
+        if(req.query?.join!=='1'&&await signup.ready(cfg,pool))return sendAuthPage(res,'onboard',{registrationEnabled:true});
+        return res.type('html').send(page('Join a company','<form method="post">'+fields+'<label>Invitation code<input name="invite" maxlength="64" autocomplete="off" required></label><button>Continue</button></form>'));
     });
-    app.get('/onboard',(req,res)=>config()?res.type('html').send(page('Create or join a company','<form method="post">'+fields+'<label>New company name<input name="company" maxlength="120"></label><label>Invitation code (if joining)<input name="invite" maxlength="64" autocomplete="off"></label><button>Continue</button></form>')):res.sendStatus(404));
     app.post('/onboard',form,async(req,res)=>{
         const cfg=config();if(!cfg)return res.sendStatus(404);
-        const email=emailOf(req.body.email),password=String(req.body.password||''),company=String(req.body.company||'').trim(),invite=String(req.body.invite||'').trim();
+        const email=emailOf(req.body?.email),password=String(req.body?.password||''),company=String(req.body?.company||'').trim(),invite=String(req.body?.invite||'').trim();
         if(!validEmail(email)||password.length<1||password.length>128||(!invite&&(!company||company.length>120))||(invite&&!/^[a-f0-9]{64}$/.test(invite)))return res.status(400).send('Invalid company or invitation details.');
         try {
+            if(!invite&&!await signup.ready(cfg,pool))return res.sendStatus(503);
             if(await countAttempt(loginBucket(req.ip))>5)return res.sendStatus(429);
             const identity=await verifiedIdentity(cfg,email,password);
             if(!identity)return res.status(401).send('Verified email and correct password required.');
-            const result=await enroll(identity,company,invite);
+            const intended=invite?'':signup.readIntent(identity.registrationIntent,identity,process.env.SESSION_SECRET);
+            if(!invite&&(!intended||intended!==company))return res.status(403).send('Registration intent invalid or expired.');
+            const result=await enroll(identity,invite?'':intended,invite);
+            if(result.blocked)return res.sendStatus(503);
             if(result.invalidInvite)return res.status(403).send('Invitation invalid, expired or already used.');
             return res.redirect('/employee/login');
         }catch(err){console.error('[onboarding] enrollment unavailable:',err.code||'unknown');return res.status(503).send('Company setup not available yet.');}
