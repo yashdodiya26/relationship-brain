@@ -23,3 +23,8 @@ test('store uses current admin workspace and scoped deterministic dedupe ID',asy
  await assert.rejects(storeInbox(pool,{id:'other',role:'owner'},'IN',[m]));
  await assert.rejects(storeInbox(pool,ws,'US',[m]));
 });
+test('response trace never includes email addresses, subject contents, account ids or body',()=>{
+ const trace=require('../src/zoho/mcpRead').responseShape({structuredContent:{data:[{accountId:'1234567890',emailAddress:'private@example.test',subject:'SECRET_SUBJECT',content:'SECRET_BODY'}]}});
+ assert.ok(trace.fields.includes('accountId:string'));
+ assert.doesNotMatch(JSON.stringify(trace),/1234567890|private@example|SECRET/);
+});

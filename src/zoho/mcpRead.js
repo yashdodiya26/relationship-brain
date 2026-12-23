@@ -39,6 +39,24 @@ function buildArguments(schema,values){
  }
  return build(schema,0);
 }
+// Debug only response shape, never any mailbox string, sender, token or ID.
+function responseShape(result){
+  const fields=new Set(),errors=new Set();let objects=0,arrays=0,nodes=0;
+  const known=new Set(['structuredContent','content','data','result','status','code','message','isError','text','type','accounts','mailAccounts','accountId','account_id','accountName','accountType','isPrimary','isDefault','isDefaultAccount','primary','emailAddress','emailId','emailAddressList','folders','folderList','folderId','folderName','folderType','folder_id','folder_name','name','messages','mails','emails','messageId','message_id','subject','fromAddress','fromEmail','from','sender','receivedTime','sentTime','messageTime','timestamp','plainText','plainContent','messageContent','body','summary','response','responseData','executionResult','toolResult','output']);
+  function scan(v,key='',depth=0){
+    if(++nodes>500||depth>9)return;
+    if(typeof v==='string'){
+      if(v.length<=1024*1024&&/^[\s]*[\[{]/.test(v)){try{scan(JSON.parse(v),key,depth+1);return;}catch(_){}}
+      if(result?.isError===true&&['text','message'].includes(key))for(const word of ['invalid','permission','denied','not found','required','unsupported','missing','unknown','failed','argument','token','scope','error'])if(v.toLowerCase().includes(word))errors.add(word);
+      return;
+    }
+    if(Array.isArray(v)){arrays++;for(const item of v.slice(0,3))scan(item,key,depth+1);return;}
+    if(!plain(v))return;
+    objects++;
+    for(const [k,x] of Object.entries(v)){if(known.has(k))fields.add(k+':'+(Array.isArray(x)?'array':typeof x));scan(x,k,depth+1);}
+  }scan(result);
+  return {isError:result?.isError===true,fields:[...fields].sort(),objects,arrays,errors:[...errors].sort()};
+}
 function unwrap(result){
  if(!plain(result)||result.isError===true)throw fail('provider');
  let root=result.structuredContent;
@@ -50,6 +68,9 @@ function unwrap(result){
   if(typeof root==='string'&&/^[\s]*[\[{]/.test(root)){try{root=JSON.parse(root);continue;}catch(_){}}
   if(plain(root)&&Object.hasOwn(root,'data')){root=root.data;continue;}
   if(plain(root)&&Object.hasOwn(root,'result')){root=root.result;continue;}
+  if(plain(root)&&Object.hasOwn(root,'response')){root=root.response;continue;}
+  if(plain(root)&&Object.hasOwn(root,'responseData')){root=root.responseData;continue;}
+  if(plain(root)&&Object.hasOwn(root,'output')){root=root.output;continue;}
   break;
  }
  return root;
@@ -98,9 +119,9 @@ async function readInbox({schemas,wrapper,invoke,limit=5}){
   collect(args);
   const needed={getMailAccounts:[],getAccountDetails:['accountId'],getAllFolders:['accountId'],listEmails:['accountId','folderId','limit'],getMessageContent:['accountId','messageId']}[name];
   if(needed.some(k=>!supplied.has(k)))throw fail('arguments_'+name);
-  try{return await invoke(wire,args);}catch(_){throw fail('provider_'+name);}
+  try{const result=await invoke(wire,args);console.info('Zoho read response shape',JSON.stringify({name,...responseShape(result)}));return result;}catch(_){throw fail('provider_'+name);}
  }
- let accounts;try{accounts=records(await read('getMailAccounts'),['accounts','mailAccounts']);}catch(_){throw fail('accounts_response');}
+ let accounts;try{accounts=records(await read('getMailAccounts'),['accounts','mailAccounts']);}catch(err){throw fail('accounts_'+(typeof err.stage==='string'?err.stage:'response'));}
  const valid=accounts.map(a=>({obj:a,id:idValue(a.accountId??a.account_id)})).filter(a=>a.id);
  const primary=valid.filter(a=>a.obj.isPrimary===true||a.obj.primary===true||a.obj.isDefault===true||a.obj.isDefaultAccount===true);
  const account=valid.length===1?valid[0]:primary.length===1?primary[0]:null;
@@ -137,4 +158,4 @@ async function storeInbox(pool,workspace,region,messages){
  }
  return created;
 }
-module.exports={REVIEWED,WRAPPER_HASH,hash,buildArguments,readInbox,storeInbox};
+module.exports={responseShape,REVIEWED,WRAPPER_HASH,hash,buildArguments,readInbox,storeInbox};
