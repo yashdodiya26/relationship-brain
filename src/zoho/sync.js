@@ -3,6 +3,11 @@ const crypto=require('node:crypto');
 const {hasTenantReadScope}=require('../services/tenantReadScope');
 
 const LIMIT=10;
+const REQUEST_TIMEOUT_MS=6000;
+const TOTAL_SYNC_MS=39000;
+const HISTORY_RESERVE_MS=12000;
+const LATEST_TARGET_MS=24000;
+const MAX_PAGE_START=100000;
 const MAX_RESPONSE_BYTES=2*1024*1024;
 const MAX_TEXT=100000;
 const BASES={IN:'https://mail.zoho.in',US:'https://mail.zoho.com'};
@@ -31,17 +36,25 @@ async function responseJSON(response){
         return JSON.parse(Buffer.concat(chunks).toString('utf8'));
     }catch(err){if(err instanceof ZohoSyncError)throw err;throw new ZohoSyncError(502,'Invalid Zoho response');}
 }
-async function getData(base,token,path,query={},fetchImpl=fetch){
+async function getData(base,token,path,query={},fetchImpl=fetch,timeoutMs=REQUEST_TIMEOUT_MS){
     if(!Object.values(BASES).includes(base)||!safeToken(token)||!/^\/api\/accounts\/\d+(?:\/[a-z\d]+)*$/.test(path))
         throw new ZohoSyncError(502,'Invalid Zoho API configuration');
     const url=new URL(path,base);
     for(const [key,value] of Object.entries(query))url.searchParams.set(key,String(value));
-    let res;
-    try{res=await fetchImpl(url,{method:'GET',headers:{Accept:'application/json',Authorization:'Zoho-oauthtoken '+token},redirect:'error',signal:AbortSignal.timeout(6000)});}
-    catch(_){throw new ZohoSyncError(502,'Zoho request failed');}
-    if(res.status===401)throw new ZohoSyncError(502,'Zoho rejected the access token; retry or reconnect');
-    if(!res.ok)throw new ZohoSyncError(502,'Zoho request failed');
-    const parsed=await responseJSON(res);
+    const timeout=Math.min(REQUEST_TIMEOUT_MS,Math.floor(timeoutMs));
+    if(!Number.isFinite(timeout)||timeout<1)throw new ZohoSyncError(503,'Zoho page time budget exhausted','ZOHO_PAGE_BUDGET');
+    const signal=AbortSignal.timeout(timeout);
+    let res,parsed;
+    try{
+        res=await fetchImpl(url,{method:'GET',headers:{Accept:'application/json',Authorization:'Zoho-oauthtoken '+token},redirect:'error',signal});
+        if(res.status===401)throw new ZohoSyncError(502,'Zoho rejected the access token; retry or reconnect');
+        if(!res.ok)throw new ZohoSyncError(502,'Zoho request failed');
+        parsed=await responseJSON(res);
+    }catch(err){
+        if(signal.aborted&&timeout<REQUEST_TIMEOUT_MS)throw new ZohoSyncError(503,'Zoho page time budget exhausted','ZOHO_PAGE_BUDGET');
+        if(err instanceof ZohoSyncError)throw err;
+        throw new ZohoSyncError(502,'Zoho request failed');
+    }
     if(Number(parsed?.status?.code)!==200||parsed.data==null)throw new ZohoSyncError(502,'Zoho returned an invalid result');
     return parsed.data;
 }
@@ -118,7 +131,44 @@ async function persistMessage(pool,workspace,account,lease,msg){
 function pageOffset(state,folder){
     const value=state?.zoho?.[folder.name]?.start;
     const previousId=state?.zoho?.[folder.name]?.folderId;
-    return previousId===folder.folderId&&Number.isSafeInteger(value)&&value>=1&&value<=100000?value:1;
+    return previousId===folder.folderId&&Number.isSafeInteger(value)&&value>=1&&value<=MAX_PAGE_START?value:1;
+}
+// Every sync revisits each folder's first page. A separate history cursor is
+// advanced only after its whole page has been considered; offset-based provider
+// pagination can shift as mail arrives, so completion is never a whole-mailbox claim.
+function nextPageStart(dataLength,start){
+    return dataLength===LIMIT&&start+LIMIT<=MAX_PAGE_START?start+LIMIT:1;
+}
+function splitDeadline(deadline,now,remainingPages){
+    return now()+Math.max(0,Math.floor((deadline-now())/remainingPages));
+}
+async function readFolderPage({folder,start,deadline,now,call,pool,workspace,account,lease,result}){
+    const budgetCall=(path,params)=>call(path,params,deadline-now());
+    if(now()>=deadline)return {complete:false,next:start};
+    let data;
+    try{
+        data=await budgetCall('/messages/view',{folderId:folder.folderId,start,limit:LIMIT,includeto:true,sortBy:'date',sortorder:false,includesent:folder.name==='Sent'});
+        if(!Array.isArray(data)||data.length>LIMIT)throw new ZohoSyncError(502,'Invalid Zoho mail list');
+        for(const row of data){
+            if(now()>=deadline)return {complete:false,next:start};
+            result.fetched++;
+            if(!numericId(row?.messageId)||row.folderId!==folder.folderId){result.skipped++;continue;}
+            const known=await pool.query("SELECT 1 FROM messages WHERE organization_id=$1 AND channel='zoho' AND external_id=$2",[workspace.id,externalId(workspace.id,account,row.messageId)]);
+            if(known.rows.length){result.duplicates++;continue;}
+            if(now()>=deadline)return {complete:false,next:start};
+            const body=await budgetCall('/folders/'+folder.folderId+'/messages/'+row.messageId+'/content',{includeBlockContent:false});
+            const msg=normalizeMessage(row,folder,account.email,body?.content);
+            if(!msg){result.skipped++;continue;}
+            // A completed body fetch may cross the deadline by milliseconds;
+            // do not give one folder an unbounded sequence of DB writes after it.
+            if(now()>=deadline)return {complete:false,next:start};
+            if(await persistMessage(pool,workspace,account,lease,msg))result.imported++;else result.duplicates++;
+        }
+    }catch(err){
+        if(err?.code==='ZOHO_PAGE_BUDGET')return {complete:false,next:start};
+        throw err;
+    }
+    return {complete:true,next:nextPageStart(data.length,start)};
 }
 async function syncZohoAccount(pool,workspace,id,deps={}){
     checkScope(pool,workspace);
@@ -126,7 +176,8 @@ async function syncZohoAccount(pool,workspace,id,deps={}){
     const {zohoConfig,getZohoAccessToken}=deps.oauth||require('./oauth');
     const config=zohoConfig(deps.env);
     if(!config||!Object.values(BASES).includes(config.mailBase))throw new ZohoSyncError(503,'Zoho Mail is not configured');
-    const lease=crypto.randomUUID(),deadline=Date.now()+39000;
+    const now=typeof deps.now==='function'?deps.now:Date.now;
+    const lease=crypto.randomUUID(),deadline=now()+TOTAL_SYNC_MS;
     const claim=await pool.query(`UPDATE email_accounts SET sync_lease_id=$3,sync_lease_until=now()+interval '90 seconds'
         WHERE organization_id=$1 AND id=$2 AND provider='zoho' AND status='active'
         AND (sync_lease_until IS NULL OR sync_lease_until<now())
@@ -139,32 +190,60 @@ async function syncZohoAccount(pool,workspace,id,deps={}){
             throw new ZohoSyncError(409,'Zoho account requires reconnect');
         const token=await getZohoAccessToken(account,{env:deps.env,fetchImpl:deps.fetchImpl});
         const api='/api/accounts/'+account.provider_account_id;
-        const call=(path,params)=>getData(config.mailBase,token,path,params,deps.fetchImpl||fetch);
-        const folders=foldersToSync(await call(api+'/folders'));
+        const call=(path,params,timeout)=>getData(config.mailBase,token,api+path,params,deps.fetchImpl||fetch,timeout);
+        const folders=foldersToSync(await call('/folders',{},deadline-now()));
         const state={zoho:{}};
-        for(const folder of folders){
-            const start=pageOffset(account.sync_state,folder);
-            state.zoho[folder.name]={start,folderId:folder.folderId};
-            if(Date.now()>=deadline){result.pending=true;continue;}
-            const data=await call(api+'/messages/view',{folderId:folder.folderId,start,limit:LIMIT,includeto:true,sortBy:'date',sortorder:false,includesent:folder.name==='Sent'});
-            if(!Array.isArray(data)||data.length>LIMIT)throw new ZohoSyncError(502,'Invalid Zoho mail list');
-            let complete=true;
-            for(const row of data){
-                if(Date.now()>=deadline){complete=false;result.pending=true;break;}
-                result.fetched++;
-                if(!numericId(row?.messageId)||row.folderId!==folder.folderId){result.skipped++;continue;}
-                // Skip known imports before fetching their bodies. The insert repeats the lease and dedup guards.
-                const known=await pool.query("SELECT 1 FROM messages WHERE organization_id=$1 AND channel='zoho' AND external_id=$2",[workspace.id,externalId(workspace.id,account,row.messageId)]);
-                if(known.rows.length){result.duplicates++;continue;}
-                const body=await call(api+'/folders/'+folder.folderId+'/messages/'+row.messageId+'/content',{includeBlockContent:false});
-                const msg=normalizeMessage(row,folder,account.email,body?.content);
-                if(!msg){result.skipped++;continue;}
-                if(await persistMessage(pool,workspace,account,lease,msg))result.imported++;else result.duplicates++;
+        const historical=folders.filter(folder=>pageOffset(account.sync_state,folder)>1);
+        const remaining=Math.max(0,deadline-now());
+        // Keep a fair portion of the deadline for existing history cursors, but
+        // leave at least two-thirds for the newest Inbox/Sent pages first.
+        const reserved=historical.length?Math.min(HISTORY_RESERVE_MS,Math.floor(remaining/3),Math.max(0,remaining-LATEST_TARGET_MS)):0;
+        const latestDeadline=deadline-reserved;
+        let firstError=null;
+        const readPage=(folder,start,until)=>readFolderPage({folder,start,deadline:until,now,call,pool,workspace,account,lease,result});
+        // Latest pages always run, even while an older history cursor is pending.
+        for(let index=0;index<folders.length;index++){
+            const folder=folders[index],previous=pageOffset(account.sync_state,folder);
+            state.zoho[folder.name]={start:previous,folderId:folder.folderId};
+            const until=splitDeadline(latestDeadline,now,folders.length-index);
+            try{
+                const page=await readPage(folder,1,until);
+                if(!page.complete)result.pending=true;
+                else if(previous===1)state.zoho[folder.name].start=page.next;
+            }catch(err){
+                // A failed Inbox provider request must not suppress the Sent
+                // attempt. A lost lease, however, invalidates the entire sync.
+                if(err?.status===409)throw err;
+                firstError ||=err;
             }
-            if(complete)state.zoho[folder.name].start=data.length===LIMIT&&start+LIMIT<=100000?start+LIMIT:1;
-            if(state.zoho[folder.name].start!==1)result.pending=true;
         }
-        const finalized=await pool.query("UPDATE email_accounts SET sync_state=$4,last_sync_at=now(),sync_error=NULL WHERE organization_id=$1 AND id=$2 AND provider='zoho' AND sync_lease_id=$3 AND sync_lease_until>now() RETURNING id",[workspace.id,id,lease,state]);
+        // If there was a real provider failure, keep the prior state so the
+        // retry re-reads the same bounded pages without losing earlier rows.
+        if(firstError)throw firstError;
+        // One history page per invocation leaves room for real progress rather
+        // than splitting the residual deadline into tiny slices. Rotate the
+        // preferred folder across repeated calls, even if a page times out.
+        const selected=historical.find(folder=>folder.name===account.sync_state?.zoho?.nextHistoryFolder)||historical[0];
+        if(selected){
+            state.zoho.nextHistoryFolder=selected.name==='Inbox'?'Sent':'Inbox';
+            const start=pageOffset(account.sync_state,selected);
+            try{
+                const page=await readPage(selected,start,deadline);
+                if(page.complete)state.zoho[selected.name].start=page.next;
+                else result.pending=true;
+            }catch(err){
+                if(err?.status===409)throw err;
+                // Recent pages already succeeded. Preserve the history cursor
+                // and report a partial sync, allowing the alternate folder to
+                // make progress on the next request.
+                result.errors++;
+                result.pending=true;
+            }
+        }else{
+            state.zoho.nextHistoryFolder=account.sync_state?.zoho?.nextHistoryFolder==='Sent'?'Sent':'Inbox';
+        }
+        if(folders.some(folder=>state.zoho[folder.name].start!==1))result.pending=true;
+        const finalized=await pool.query("UPDATE email_accounts SET sync_state=$4,last_sync_at=now(),sync_error=$5 WHERE organization_id=$1 AND id=$2 AND provider='zoho' AND sync_lease_id=$3 AND sync_lease_until>now() RETURNING id",[workspace.id,id,lease,state,result.errors?'Zoho history page interrupted; some messages were saved and the cursor was retained. Retry to continue.':null]);
         if(!finalized.rows.length)throw new ZohoSyncError(409,'Zoho sync interrupted by account change or expired lease');
         return result;
     }catch(err){
@@ -184,4 +263,4 @@ async function zohoStatus(pool,workspace,deps={}){
     const {rows}=await pool.query("SELECT id,email,status,last_sync_at,sync_error,COALESCE(sync_lease_until>now(),false) AS busy FROM email_accounts WHERE organization_id=$1 AND provider='zoho' ORDER BY id",[workspace.id]);
     return {configured,accounts:rows};
 }
-module.exports={ZohoSyncError,syncZohoAccount,zohoStatus,foldersToSync,normalizeMessage,externalId,plainText,extractAddresses,getData,INSERT_SQL,pageOffset};
+module.exports={ZohoSyncError,syncZohoAccount,zohoStatus,foldersToSync,normalizeMessage,externalId,plainText,extractAddresses,getData,INSERT_SQL,pageOffset,nextPageStart,splitDeadline};
