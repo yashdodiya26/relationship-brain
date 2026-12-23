@@ -9,7 +9,7 @@ const RESULT_TTL_MS=2*60*1000;
 const PRODUCTION_ORIGIN='https://relationship-brain-seven.vercel.app';
 const ACCOUNTS=Object.freeze({IN:'https://accounts.zoho.in',US:'https://accounts.zoho.com'});
 const MCP_HOSTS=Object.freeze({IN:'https://mcp.zoho.in',US:'https://mcp.zoho.com'});
-const STATUS=new Set(['verified','denied','error','state']);
+const STATUS=new Set(['verified','saved','unavailable','denied','error','state']);
 const ROLE=new Set(['owner','admin']);
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE43=/^[A-Za-z0-9_-]{43}$/;
@@ -23,6 +23,9 @@ function availableZohoMcpRegions(env=process.env){
         if(url.origin!==PRODUCTION_ORIGIN||url.pathname!=='/'||url.search||url.hash||url.username||url.password)return [];
         return Object.keys(ACCOUNTS);
     }catch(_){return [];}
+}
+function availableZohoMcpPersistenceRegions(env=process.env){
+    return env.ZOHO_MCP_PERSISTENCE_ENABLED==='true'?availableZohoMcpRegions(env):[];
 }
 function scoped(pool,req){
     const current=pool.currentWorkspace?.();
@@ -43,20 +46,23 @@ function expiresIn(exp,now,ttl){
 function challenge(verifier){
     return crypto.createHash('sha256').update(verifier).digest('base64url');
 }
-function createState(workspace,session,dc,sign,now=Date.now()){
-    if(!session||!Object.hasOwn(ACCOUNTS,dc))throw Error('Invalid OAuth intent');
+function createState(workspace,session,dc,sign,now=Date.now(),mode='discover'){
+    if(!session||!Object.hasOwn(ACCOUNTS,dc)||!['discover','persist'].includes(mode))throw Error('Invalid OAuth intent');
     const nonce=random(),verifier=random(),exp=String(now+STATE_TTL_MS);
     const fields=[dc,exp,nonce,verifier];
+    if(mode==='persist')fields.push(mode);
     return {state:nonce,challenge:challenge(verifier),value:[...fields,signature(sign,'rb-zoho-mcp-state-v1',workspace,session,fields)].join('.')};
 }
 function readState(workspace,session,state,value,sign,safeEqual,now=Date.now()){
     if(!session||typeof state!=='string'||!SAFE43.test(state)||typeof value!=='string'||value.length>300)return null;
     const fields=value.split('.');
-    if(fields.length!==5)return null;
-    const [dc,exp,nonce,verifier,sig]=fields;
+    if(fields.length!==5&&fields.length!==6)return null;
+    const [dc,exp,nonce,verifier]=fields;
+    const mode=fields.length===6?fields[4]:'discover',sig=fields.at(-1);
+    if(fields.length===6&&mode!=='persist')return null;
     if(!Object.hasOwn(ACCOUNTS,dc)||!expiresIn(exp,now,STATE_TTL_MS)||!SAFE43.test(nonce)||!SAFE43.test(verifier)||!SAFE43.test(sig)||!safeEqual(state,nonce))return null;
-    if(!safeEqual(sig,signature(sign,'rb-zoho-mcp-state-v1',workspace,session,fields.slice(0,4))))return null;
-    return {dc,verifier};
+    if(!safeEqual(sig,signature(sign,'rb-zoho-mcp-state-v1',workspace,session,fields.slice(0,-1))))return null;
+    return {dc,verifier,mode};
 }
 function cookie(name,value,path,ttl){
     return name+'='+encodeURIComponent(value)+'; Path='+path+'; Secure; HttpOnly; SameSite=Lax; Max-Age='+Math.floor(ttl/1000);
@@ -65,8 +71,8 @@ function setStateCookie(res,value,ttl){res.append('Set-Cookie',cookie(STATE_COOK
 function setResultCookie(res,value,ttl){res.append('Set-Cookie',cookie(RESULT_COOKIE,value,'/connect',ttl));}
 function resultFields(status,dc,toolCount,exp,nonce){
     if(!STATUS.has(status)||!(dc===null||Object.hasOwn(ACCOUNTS,dc)))return null;
-    if(status==='verified'&&(!dc||!Number.isSafeInteger(toolCount)||toolCount<0||toolCount>1000))return null;
-    if(status!=='verified'&&toolCount!==null)return null;
+    if(['verified','saved'].includes(status)&&(!dc||!Number.isSafeInteger(toolCount)||toolCount<0||toolCount>1000))return null;
+    if(!['verified','saved'].includes(status)&&toolCount!==null)return null;
     return [status,dc||'-',toolCount===null?'-':String(toolCount),exp,nonce];
 }
 function createResult(workspace,session,status,dc,toolCount,sign,now=Date.now()){
@@ -109,21 +115,37 @@ function regionMatches(query,dc){
 }
 
 // This route is mounted after existing authentication, tenant scope and write
-// origin middleware. No Zoho tokens are persisted, logged, placed in cookies,
-// returned to the client or used for tool invocation.
-function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth'),protocol=require('../zoho/mcp'),fetchImpl=fetch}={}){
+// origin middleware. Discovery never persists tokens; separately gated,
+// explicit persistent consent can store a refresh-verified encrypted grant.
+// No token is logged, placed in cookies, returned to the client or used to
+// invoke tools.
+async function listZohoMcpGrants(req,pool,env=process.env){
+    if(!availableZohoMcpPersistenceRegions(env).length)return [];
+    if(!scoped(pool,req))throw Error('Workspace administrator required');
+    return require('../zoho/mcpGrants').createGrantStore(pool).list(req.workspace);
+}
+function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth'),protocol=require('../zoho/mcp'),fetchImpl=fetch,
+    grants=require('../zoho/mcpGrants').createGrantStore(pool)}={}){
     const {sign,safeEqual,parseCookies}=auth;
-    app.post('/connect/zoho-mcp',(req,res)=>{
+    function start(mode){return async(req,res)=>{
         safeHeaders(res);
-        const available=availableZohoMcpRegions(env);
+        const available=mode==='persist'?availableZohoMcpPersistenceRegions(env):availableZohoMcpRegions(env);
         if(!available.length)return res.sendStatus(404);
         if(!scoped(pool,req)||req.get('origin')!==PRODUCTION_ORIGIN)return res.sendStatus(403);
         const session=binding(parseCookies(req));
         if(!session)return res.sendStatus(403);
         const dc=req.body?.dc;
         if(typeof dc!=='string'||!available.includes(dc))return res.sendStatus(400);
+        if(mode==='persist'&&req.body?.consent!=='yes')return res.sendStatus(400);
         try{
-            const intent=createState(req.workspace,session,dc,sign);
+            if(mode==='persist'){
+                try{await grants.preflight(req.workspace);}catch(_){
+                    setStateCookie(res,'',0);
+                    setResultCookie(res,createResult(req.workspace,session,'unavailable',dc,null,sign)||'',RESULT_TTL_MS);
+                    return res.redirect(303,'/connect?zoho_mcp=result');
+                }
+            }
+            const intent=createState(req.workspace,session,dc,sign,Date.now(),mode);
             const url=protocol.createAuthorizationUrl(dc,{state:intent.state,challenge:intent.challenge});
             // Defense in depth: even a malformed provider response cannot cause
             // an arbitrary browser redirect outside the fixed Zoho host.
@@ -131,12 +153,33 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
             const endpoint=new URL(protocol.regions[dc].authorizationEndpoint);
             if(endpoint.origin!==MCP_HOSTS[dc]||parsed.origin!==endpoint.origin||
                parsed.pathname!==endpoint.pathname||parsed.username||parsed.password||parsed.hash)throw Error('Invalid authorization URL');
+            if(mode==='persist')await grants.begin(req.workspace,dc,intent.state);
             setResultCookie(res,'',0);
             setStateCookie(res,intent.value,STATE_TTL_MS);
             return res.redirect(303,parsed.href);
         }catch(_){
             setStateCookie(res,'',0);
             setResultCookie(res,createResult(req.workspace,session,'error',dc,null,sign)||'',RESULT_TTL_MS);
+            return res.redirect(303,'/connect?zoho_mcp=result');
+        }
+    };}
+    app.post('/connect/zoho-mcp',start('discover'));
+    app.post('/connect/zoho-mcp/persist',start('persist'));
+    app.post('/connect/zoho-mcp/disconnect',async(req,res)=>{
+        safeHeaders(res);
+        const available=availableZohoMcpPersistenceRegions(env);
+        if(!available.length)return res.sendStatus(404);
+        if(!scoped(pool,req)||req.get('origin')!==PRODUCTION_ORIGIN)return res.sendStatus(403);
+        const cookies=parseCookies(req),session=binding(cookies);
+        if(!session)return res.sendStatus(403);
+        const dc=req.body?.dc;
+        if(typeof dc!=='string'||!available.includes(dc))return res.sendStatus(400);
+        try{
+            await grants.clear(req.workspace,dc);
+            setStateCookie(res,'',0);setResultCookie(res,'',0);
+            return res.redirect(303,'/connect?zoho_mcp=disconnected');
+        }catch(_){
+            setResultCookie(res,createResult(req.workspace,session,'unavailable',dc,null,sign)||'',RESULT_TTL_MS);
             return res.redirect(303,'/connect?zoho_mcp=result');
         }
     });
@@ -160,8 +203,24 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
             const intent=readState(req.workspace,session,query.state,cookies[STATE_COOKIE],sign,safeEqual);
             if(!intent||!available.includes(intent.dc)||!regionMatches(query,intent.dc))return finish('state');
             dc=intent.dc;
+            if(intent.mode==='persist'&&!availableZohoMcpPersistenceRegions(env).includes(dc))return finish('unavailable',dc);
             if(query.error!==undefined)return finish('denied',dc);
             if(typeof query.code!=='string'||!CODE.test(query.code))return finish('state',dc);
+            if(intent.mode==='persist'){
+                try{
+                    const tokens=await protocol.exchangeCode(dc,{code:query.code,verifier:intent.verifier,persist:true,fetchImpl});
+                    if(typeof tokens?.refreshToken!=='string'||!tokens.refreshToken)return finish('unavailable',dc);
+                    const renewed=await protocol.refreshAccessToken(dc,{refreshToken:tokens.refreshToken,fetchImpl});
+                    if(typeof renewed?.accessToken!=='string'||!renewed.accessToken||
+                        typeof renewed.refreshToken!=='string'||!renewed.refreshToken)return finish('unavailable',dc);
+                    const tools=await protocol.discoverTools(dc,renewed.accessToken,{fetchImpl,includeSchemas:true});
+                    if(!Array.isArray(tools)||tools.length>1000)return finish('unavailable',dc);
+                    await grants.save(req.workspace,dc,renewed.refreshToken,query.state);
+                    // This is only an OAuth grant; mailbox identity and safe
+                    // import capability have not been verified.
+                    return finish('saved',dc,tools.length);
+                }catch(_){return finish('unavailable',dc);}
+            }
             const tokens=await protocol.exchangeCode(dc,{code:query.code,verifier:intent.verifier,fetchImpl});
             if(typeof tokens?.accessToken!=='string'||!tokens.accessToken)return finish('error',dc);
             const tools=await protocol.discoverTools(dc,tokens.accessToken,{fetchImpl});
@@ -174,4 +233,5 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
         }
     });
 }
-module.exports={CALLBACK,STATE_COOKIE,RESULT_COOKIE,STATE_TTL_MS,RESULT_TTL_MS,availableZohoMcpRegions,createState,readState,createResult,readResult,consumeZohoMcpResult,mountZohoMcp};
+module.exports={CALLBACK,STATE_COOKIE,RESULT_COOKIE,STATE_TTL_MS,RESULT_TTL_MS,availableZohoMcpRegions,availableZohoMcpPersistenceRegions,listZohoMcpGrants,createState,readState,createResult,readResult,consumeZohoMcpResult,mountZohoMcp};
+
