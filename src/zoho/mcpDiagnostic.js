@@ -9,11 +9,12 @@ const all=(1<<REQUIRED_TOOLS.length)-1;
 // The only parts of a discovery response that may leave the server are a fixed
 // status, known required tool names, and one-way fingerprints. Never return a
 // tool definition, arbitrary provider string, tool output, token or mailbox.
-function diagnoseImport(region,tools){
+function diagnoseImport(region,tools,productReview){
     const discovered=inspectImportCapabilities(region,tools);
     const contract=getImportContractStatus(region,tools);
     if(contract.state==='MISSING_READ_TOOLS'){
         const progressive=reviewProgressive(tools);
+        if(progressive&&productReview!==undefined)progressive.productReview=productReview;
         if(encodeProgressive(progressive))return progressive;
     }
     return {state:contract.state,missing:discovered.missing,schemaFingerprints:discovered.schemaFingerprints};
@@ -38,7 +39,7 @@ function encodeDiagnostic(report){
 }
 
 function decodeDiagnostic(value){
-    if(typeof value==='string'&&value.startsWith('P~'))return decodeProgressive(value);
+    if(typeof value==='string'&&(value.startsWith('P~')||value.startsWith('P2~')))return decodeProgressive(value);
     if(typeof value!=='string'||value.length>400)return null;
     const [state,rawMask,...fingerprints]=value.split('~');
     if(!/^(0|[1-9][0-9]?)$/.test(rawMask||'')||Number(rawMask)>all)return null;

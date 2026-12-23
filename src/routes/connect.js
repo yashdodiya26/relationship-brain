@@ -27,11 +27,17 @@ function renderZohoImportDiagnostic(report){
     const safe=decodeDiagnostic(encodeDiagnostic(report));
     if(!safe)return '';
     if(safe.state==='PROGRESSIVE_REVIEW_REQUIRED'){
+        const product=safe.productReview?{
+            mail_found:`<p>Mail product service name confirmed: <strong>${esc(safe.productReview.serviceName)}</strong>. Specific read tools still need review.</p>`,
+            not_confirmed:'<p>Product listing returned no unambiguous recognized Mail service name.</p>',
+            schema_unverified:'<p>Product listing requires schema review before the first metadata call.</p>',
+            unavailable:'<p>Product metadata listing was unavailable. No mailbox calls were attempted.</p>'
+        }[safe.productReview.state]:'';
         const entries=safe.wrappers.map(([name,hash,fields,hidden])=>{
             const structure=fields.length?fields.map(([key,type,required])=>esc(key)+' ('+esc(type)+(required?', required':', optional')+')').join(', '):'No recognized top-level fields';
             return `<li><strong>${esc(name)}</strong><br>${structure}${hidden?`; ${hidden} other field(s) withheld.`:''}<br>${hash?`<code style="overflow-wrap:anywhere">Schema SHA-256: ${esc(hash)}</code>`:'Schema unavailable'}</li>`;
         }).join('');
-        return `<div class="notice warning" role="status"><strong>Zoho email import: not enabled</strong><p>Progressive Zoho MCP wrapper tools detected. The connector must discover the Mail product and review the specific read-only tool contracts before any email import is safe.</p><details open><summary>Progressive wrapper schema review</summary><ul>${entries}</ul></details><p>Only tool metadata was checked. No mailbox calls were made.</p></div>`;
+        return `<div class="notice warning" role="status"><strong>Zoho email import: not enabled</strong><p>Progressive Zoho MCP wrapper tools detected. The connector must discover the Mail product and review the specific read-only tool contracts before any email import is safe.</p>${product}<details open><summary>Progressive wrapper schema review</summary><ul>${entries}</ul></details><p>Only tool metadata was checked. No mailbox calls were made.</p></div>`;
     }
     const explanation={
         INVALID_DISCOVERY:'The provider metadata could not be validated.',
@@ -55,7 +61,10 @@ function renderZohoMcpResult(result){
     if(result.status==='saved'&&region){
         return `<div class="notice success" role="status"><strong>Ongoing authorization saved · ${region}</strong><p>Token refresh verified. Mailbox identity, email import and automatic sync are not enabled yet.</p></div>${renderZohoImportDiagnostic(result.diagnostic)}`;
     }
-    const messages={unavailable:'Ongoing authorization could not be verified or saved. No new authorization was stored.',denied:'Consent was not approved.',state:'The secure consent session expired or could not be verified.',error:'Zoho Mail MCP verification could not be completed.'};
+    if(result.status==='reviewed'&&region){
+        return `<div class="notice success" role="status"><strong>Saved Zoho authorization reviewed · ${region}</strong><p>Token refresh and metadata discovery completed. No mailbox content was imported.</p></div>${renderZohoImportDiagnostic(result.diagnostic)}`;
+    }
+    const messages={review_error:'Saved access could not be reviewed. Retry or remove stored access and reconnect if necessary.',unavailable:'Ongoing authorization could not be verified or saved. No new authorization was stored.',denied:'Consent was not approved.',state:'The secure consent session expired or could not be verified.',error:'Zoho Mail MCP verification could not be completed.'};
     const message=Object.hasOwn(messages,result.status)?messages[result.status]:null;
     return message?`<div class="notice warning" role="status"><strong>Zoho Mail MCP${region?' · '+region:''}</strong><p>${message} Start again when ready.</p></div>`:'';
 }
@@ -89,7 +98,7 @@ function createConnectRouter() {
         }
         const authorized=new Set(grants.filter(g=>g.status==='authorized'&&persistenceRegions.includes(g.region)).map(g=>g.region));
         const persistentActions=persistenceRegions.map(dc=>authorized.has(dc)?
-            `<article class="mcp-grant"><div><strong>${REGION_LABELS[dc]}</strong><span>Ongoing authorization saved · Email sync not enabled</span></div><form method="post" action="/connect/zoho-mcp/disconnect"><button class="button small" type="submit" name="dc" value="${dc}">Remove stored access</button></form></article>`:
+            `<article class="mcp-grant"><div><strong>${REGION_LABELS[dc]}</strong><span>Ongoing authorization saved · Email sync not enabled</span></div><form method="post" action="/connect/zoho-mcp/review"><button class="button small" type="submit" name="dc" value="${dc}">Review saved Zoho authorization</button></form><form method="post" action="/connect/zoho-mcp/disconnect"><button class="button small" type="submit" name="dc" value="${dc}">Remove stored access</button></form></article>`:
             `<form class="mcp-grant-form" method="post" action="/connect/zoho-mcp/persist"><label><input type="checkbox" name="consent" value="yes" required> Allow Relationship Brain to securely retain ongoing Zoho authorization. This does not enable mailbox import yet.</label><button class="button primary" type="submit" name="dc" value="${dc}">Authorize ongoing access · ${REGION_LABELS[dc]}</button></form>`).join('');
         const persistencePanel=!persistenceRegions.length?'':`<div class="mcp-persistence"><h3>Ongoing authorization</h3><p class="mcp-copy">Zoho may grant broader access than reading email. The saved authorization only supports future approved integrations; no mailbox operation is enabled by this step. Removing it here stops local access; revoke access in Zoho as well.</p>${grantsAvailable?persistentActions:'<div class="notice warning" role="alert">Saved authorization status could not be loaded. Try refreshing the page.</div>'}</div>`;
         let rows;

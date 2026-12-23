@@ -1,6 +1,9 @@
 const API = '';
 let activeSender = null;
 let activeGmailThread = null;
+let activeZohoSender = null;
+let zohoListVersion = 0;
+let zohoSelectionVersion = 0;
 let gmailSelectionVersion = 0;
 let gmailResumeTimer = null;
 let currentTab = 'overview';
@@ -73,7 +76,7 @@ function switchTab(tabName) {
   if (tabName==='access'&&!canManageTeam()) return;
   currentTab = tabName;
   if (gmailResumeTimer) { clearTimeout(gmailResumeTimer); gmailResumeTimer = null; }
-  ['overview', 'gmail', 'whatsapp', 'clients', 'tasks', 'access'].forEach(t => {
+  ['overview', 'gmail', 'zoho', 'whatsapp', 'clients', 'tasks', 'access'].forEach(t => {
     const view = document.getElementById(`view-${t}`);
     const nav = document.getElementById(`nav-${t}`);
     if (view) view.classList.add('hidden');
@@ -85,7 +88,7 @@ function switchTab(tabName) {
   if (activeView) activeView.classList.remove('hidden');
   if (activeNav) activeNav.classList.add('bg-white/10', 'text-white');
 
-  const titles = { overview: 'Overview', gmail: 'Gmail Audit Log', whatsapp: 'WhatsApp Audit Log', clients: 'Clients Directory', tasks: 'Tasks & Schedule', access:'Access & Team' };
+  const titles = { overview: 'Overview', gmail: 'Gmail Audit Log', zoho: 'Zoho Mail Inbox', whatsapp: 'WhatsApp Audit Log', clients: 'Clients Directory', tasks: 'Tasks & Schedule', access:'Access & Team' };
   document.getElementById('page-title').textContent = titles[tabName] || 'Dashboard';
 
   if (tabName === 'overview') refreshAll();
@@ -103,6 +106,7 @@ function switchTab(tabName) {
       }, 5 * 60 * 1000);
     }
   }
+  if (tabName === 'zoho') loadZohoConversations();
   if (tabName === 'whatsapp') loadConversations('whatsapp');
   if (tabName === 'clients') loadClients();
   if (tabName === 'tasks') loadTasks();
@@ -315,6 +319,99 @@ async function selectConversation(encodedSender, displaySender, channel) {
   } catch (err) { msgContainer.innerHTML = '<div class="m-auto text-appleGray text-xs">Failed to load timeline records.</div>'; }
 }
 
+// Local read-only inbox: only database records returned by the authenticated
+// backend are displayed. Connecting Zoho is not a promise that import ran.
+function zohoElement(tag, className, text) {
+  const el = document.createElement(tag);
+  el.className = className;
+  if (text !== undefined) el.textContent = String(text);
+  return el;
+}
+
+function clearZohoSelection() {
+  activeZohoSender = null;
+  ++zohoSelectionVersion;
+  document.getElementById('zoho-chat-header').textContent = 'Select a sender to view imported emails';
+  document.getElementById('zoho-chat-messages').replaceChildren();
+}
+
+async function loadZohoConversations() {
+  const version = ++zohoListVersion;
+  const status = document.getElementById('zoho-inbox-status');
+  const list = document.getElementById('zoho-conversations-list');
+  try {
+    const res = await fetch('/api/conversations?channel=zoho', {cache:'no-store'});
+    if (!res.ok) throw Error('Unavailable');
+    const rows = await res.json();
+    if (!Array.isArray(rows)) throw Error('Invalid inbox response');
+    if (version !== zohoListVersion) return;
+    list.replaceChildren();
+    if (!rows.length) {
+      status.textContent = 'No imported Zoho emails yet.';
+      list.append(zohoElement('p', 'p-4 text-xs text-appleGray',
+        canManageConnections()
+          ? 'Email import is pending or has not returned records. Check integration settings.'
+          : 'Email import is pending or has not returned records. Contact your workspace administrator.'));
+      clearZohoSelection();
+      return;
+    }
+    status.textContent = rows.length >= 200 ? 'Latest 200 senders' : rows.length + ' imported sender' + (rows.length === 1 ? '' : 's');
+    if (activeZohoSender && !rows.some(r => r.sender_email === activeZohoSender)) clearZohoSelection();
+    for (const row of rows) {
+      if (typeof row.sender_email !== 'string' || !row.sender_email) continue;
+      const button = zohoElement('button', 'w-full text-left p-3.5 hover:bg-white/5 border-b border-white/5 flex flex-col gap-1');
+      button.type = 'button';
+      button.dataset.zohoSender = row.sender_email;
+      button.classList.toggle('bg-white/10', row.sender_email === activeZohoSender);
+      button.append(zohoElement('span', 'text-xs font-semibold truncate w-full', row.sender_email));
+      button.append(zohoElement('span', 'text-[11px] text-appleGray', (Number(row.total_msgs)||0) + ' emails · ' + timeAgo(row.last_time)));
+      button.addEventListener('click', () => selectZohoSender(row.sender_email));
+      list.append(button);
+    }
+  } catch (_) {
+    if (version !== zohoListVersion) return;
+    status.textContent = 'Imported emails could not be loaded.';
+    list.replaceChildren(zohoElement('p', 'p-4 text-xs text-appleGray', 'Use Refresh to try again.'));
+    clearZohoSelection();
+  }
+}
+
+async function selectZohoSender(sender) {
+  const version = ++zohoSelectionVersion;
+  activeZohoSender = sender;
+  const header = document.getElementById('zoho-chat-header');
+  const messages = document.getElementById('zoho-chat-messages');
+  document.querySelectorAll('[data-zoho-sender]').forEach(el => el.classList.toggle('bg-white/10', el.dataset.zohoSender === sender));
+  header.replaceChildren(
+    zohoElement('div', 'font-semibold break-all', sender),
+    zohoElement('p', 'mt-1 text-[10px] text-appleGray', 'Read-only imported emails · Latest 500 records'));
+  messages.replaceChildren(zohoElement('p', 'text-xs text-appleGray', 'Loading imported emails…'));
+  try {
+    const res = await fetch('/api/conversations/' + encodeURIComponent(sender) + '?channel=zoho', {cache:'no-store'});
+    if (!res.ok) throw Error('Unavailable');
+    const rows = await res.json();
+    if (!Array.isArray(rows)) throw Error('Invalid timeline response');
+    if (version !== zohoSelectionVersion || activeZohoSender !== sender) return;
+    messages.replaceChildren();
+    if (!rows.length) {
+      messages.append(zohoElement('p', 'text-xs text-appleGray', 'No imported emails for this sender.'));
+      return;
+    }
+    for (const row of [...rows].reverse()) {
+      const mail = zohoElement('article', 'glass-panel rounded-xl border border-white/10 p-4 space-y-2 text-xs break-words');
+      mail.append(zohoElement('p', 'font-semibold', row.subject || '(No subject)'));
+      mail.append(zohoElement('p', 'text-[11px] text-appleGray', (row.direction === 'outbound' ? 'Outgoing' : 'Incoming') + ' · ' + formatDateTime(row.message_ts)));
+      // Do not render provider HTML or load external resources.
+      mail.append(zohoElement('p', 'whitespace-pre-wrap break-words', row.raw_text || 'No plain text content available.'));
+      messages.append(mail);
+    }
+    messages.scrollTop = messages.scrollHeight;
+  } catch (_) {
+    if (version !== zohoSelectionVersion || activeZohoSender !== sender) return;
+    messages.replaceChildren(zohoElement('p', 'text-xs text-appleGray', 'Could not load imported emails.'));
+  }
+}
+
 async function loadGmailStatus() {
   const el = document.getElementById('gmail-account-status');
   if (!el) return;
@@ -395,9 +492,11 @@ async function initWorkspace(){
     if(canManageConnections()){
       document.getElementById('admin-nav-group').classList.remove('hidden');
       document.getElementById('overview-zoho-mcp')?.classList.remove('hidden');
+      document.getElementById('zoho-inbox-settings')?.classList.remove('hidden');
     }else{
       document.getElementById('gmail-sync-button').classList.add('hidden');
       document.getElementById('overview-zoho-mcp')?.classList.add('hidden');
+      document.getElementById('zoho-inbox-settings')?.classList.add('hidden');
     }
     if(canManageTeam()){
       document.getElementById('overview-access').classList.remove('hidden');
@@ -410,6 +509,7 @@ async function initWorkspace(){
     document.getElementById('role-caption').textContent='Refresh or sign in again';
     document.getElementById('gmail-sync-button').classList.add('hidden');
       document.getElementById('overview-zoho-mcp')?.classList.add('hidden');
+      document.getElementById('zoho-inbox-settings')?.classList.add('hidden');
   }
 }
 const accessElement=id=>document.getElementById(id);
@@ -483,6 +583,7 @@ function refreshAll() {
   loadTasks();
   loadMeetings();
   if(currentTab==='overview')loadRecentClients();
+  if(currentTab==='zoho')loadZohoConversations();
   if(currentTab==='access'&&canManageTeam())loadAccessPanel();
 }
 

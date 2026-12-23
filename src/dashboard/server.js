@@ -259,8 +259,24 @@ app.get('/api/conversations', async (req, res) => {
     try {
         let { channel } = req.query;
         if (channel === 'email') channel = 'gmail';
-        if (channel && !['gmail', 'whatsapp'].includes(channel)) {
+        if (channel !== undefined && !['gmail', 'whatsapp', 'zoho'].includes(channel)) {
             return res.status(400).json({ error: 'Invalid channel' });
+        }
+
+        if (channel === 'zoho') {
+            // Group by the exact stored sender address, never a display name or
+            // subject that could merge unrelated customers.
+            const result = await pool.query(`
+                SELECT m.sender_email, 'zoho' AS channel,
+                       MAX(m.message_ts) AS last_time, COUNT(*)::int AS total_msgs
+                FROM messages m
+                WHERE m.organization_id = $1 AND m.channel = 'zoho'
+                  AND m.sender_email IS NOT NULL AND m.sender_email <> ''
+                  AND ${visibleMessage('m')}
+                GROUP BY m.sender_email
+                ORDER BY last_time DESC NULLS LAST, m.sender_email ASC
+                LIMIT 200`, [req.workspace.id]);
+            return res.json(result.rows);
         }
 
         let query = `
@@ -309,6 +325,28 @@ app.get('/api/conversations', async (req, res) => {
 app.get('/api/conversations/:sender', async (req, res) => {
     try {
         const sender = req.params.sender; // Express already URL-decodes params
+        let { channel } = req.query;
+        if (channel === 'email') channel = 'gmail';
+        if (channel !== undefined && !['gmail', 'whatsapp', 'zoho'].includes(channel)) {
+            return res.status(400).json({ error: 'Invalid channel' });
+        }
+        if (channel === 'zoho') {
+            if (typeof sender !== 'string' || !sender || sender.length > 1024) {
+                return res.status(400).json({ error: 'Invalid sender' });
+            }
+            // Return only the fields the read-only timeline needs. Plain text
+            // rendering avoids loading remote resources from email HTML.
+            const result = await pool.query(`
+                SELECT m.id, m.sender_email, m.subject, m.direction,
+                       m.message_ts, LEFT(m.raw_text, 65536) AS raw_text
+                FROM messages m
+                WHERE m.organization_id = $1 AND m.channel = 'zoho'
+                  AND m.sender_email = $2
+                  AND ${visibleMessage('m')}
+                ORDER BY m.message_ts DESC NULLS LAST, m.id DESC
+                LIMIT 500`, [req.workspace.id, sender]);
+            return res.json(result.rows);
+        }
         const result = await pool.query(
             `SELECT m.* FROM messages m
              LEFT JOIN clients c ON m.client_id = c.id
@@ -323,7 +361,7 @@ app.get('/api/conversations/:sender', async (req, res) => {
                    )
                )
              ORDER BY m.message_ts ASC`,
-            [sender, ['gmail','whatsapp'].includes(req.query.channel) ? req.query.channel : null]
+            [sender, channel ?? null]
         );
         res.json(result.rows);
     } catch (err) {

@@ -145,3 +145,80 @@ test('grant store encrypts tenant/region-bound secret, requires current admin sc
         await assert.rejects(store.save(workspace,'IN','mock.refresh',nonce));assert.deepEqual(await store.list(workspace),[]);
     }finally{if(old===undefined)delete process.env.TOKEN_ENC_KEY;else process.env.TOKEN_ENC_KEY=old;}
 });
+
+test('review saved authorization refreshes only the scoped grant and returns signed metadata-only result',async()=>{
+    let refreshed=null,options=null;
+    const s=setup({
+        grantOverrides:{refresh:async(...args)=>{refreshed=args;return 'mock.saved_access'}},
+        protocolOverrides:{discoverProgressiveProducts:async(dc,access,opts)=>{assert.equal(dc,'IN');assert.equal(access,'mock.saved_access');options=opts;return {tools:[{name:'ZohoMCP_listTools',inputSchema:{type:'object',properties:{productName:{type:'string'}}}}],productReview:{state:'schema_unverified',serviceName:null}}}}
+    });
+    const res=makeResponse();
+    await s.handlers['POST /connect/zoho-mcp/review'](s.req({body:{dc:'IN'}}),res);
+    assert.equal(res.code,303);assert.equal(res.url,'/connect?zoho_mcp=result');
+    assert.deepEqual(refreshed.slice(0,2),[workspace,'IN']);assert.equal(refreshed[2].env,env);
+    assert.equal(typeof options.fetchImpl,'function');
+    const report=s.read(res);
+    assert.equal(report.status,'reviewed');assert.equal(report.toolCount,1);
+    assert.equal(report.diagnostic.state,'PROGRESSIVE_REVIEW_REQUIRED');
+    assert.doesNotMatch(JSON.stringify(res),/mock\.saved_access/);
+    assert.deepEqual(s.calls,[]);
+});
+test('review rejects disabled, cross-workspace, employee, bad origin, missing session and invalid region before grant refresh',async()=>{
+    const gate=setup({config:{PUBLIC_BASE_URL:origin}});
+    const res=makeResponse();await gate.handlers['POST /connect/zoho-mcp/review'](gate.req({body:{dc:'IN'}}),res);assert.equal(res.code,404);
+    let count=0;const s=setup({grantOverrides:{refresh:async()=>{count++;return 'mock.token';}}});
+    for(const [over,expected] of [
+        [{workspace:other},403],[{workspace:{...workspace,role:'employee'}},403],[{get:()=> 'https://other.test'},403],
+        [{cookies:{}},403],[{body:{dc:'EU'}},400],[{body:{dc:['IN']}},400]
+    ]){
+        const result=makeResponse();await s.handlers['POST /connect/zoho-mcp/review'](s.req({body:{dc:'IN'},...over}),result);assert.equal(result.code,expected);
+    }
+    assert.equal(count,0);assert.deepEqual(s.calls,[]);
+});
+test('review errors are opaque and do not claim grant saved or successful disclosure',async()=>{
+    for(const s of [
+        setup({grantOverrides:{refresh:async()=>{throw Error('PRIVATE_TOKEN')}}}),
+        setup({grantOverrides:{refresh:async()=> 'mock.token'},protocolOverrides:{discoverProgressiveProducts:async()=>{throw Error('PRIVATE_MAIL')}}})
+    ]){
+        const result=makeResponse();await s.handlers['POST /connect/zoho-mcp/review'](s.req({body:{dc:'IN'}}),result);
+        assert.equal(s.read(result).status,'review_error');
+        assert.doesNotMatch(JSON.stringify(result),/PRIVATE|mock\.token/);
+    }
+});
+
+test('saved product review calls only documented listProducts with strictly empty argument contract',async()=>{
+    const calls=[],tools=[
+        {name:'ZohoMCP_listProducts',inputSchema:{type:'object',properties:{},required:[]}},
+        {name:'ZohoMCP_executeTools',inputSchema:{type:'object',properties:{tool:{type:'string'}}}}
+    ];
+    const review=await protocol.discoverProgressiveProducts('IN','mock.token',{fetchImpl:async(url,opts)=>{
+        assert.equal(url,protocol.regions.IN.resource);assert.equal(opts.redirect,'error');
+        const body=JSON.parse(opts.body);calls.push(body);
+        if(body.method==='notifications/initialized')return new Response(null,{status:202});
+        const result=body.method==='initialize'?{protocolVersion:'2025-03-26',capabilities:{tools:{}}}:
+            body.method==='tools/list'?{tools}:{content:[{type:'text',text:JSON.stringify({products:[{service_name:'ZohoMail',email:'PRIVATE_MAIL'},{service_name:'PRIVATE_OTHER'}]})}]};
+        return json({jsonrpc:'2.0',id:body.id,result});
+    }});
+    assert.deepEqual(calls.map(x=>x.method),['initialize','notifications/initialized','tools/list','tools/call']);
+    assert.deepEqual(calls.at(-1).params,{name:'ZohoMCP_listProducts',arguments:{}});
+    assert.deepEqual(review.productReview,{state:'mail_found',serviceName:'ZohoMail'});
+    assert.doesNotMatch(JSON.stringify(review),/PRIVATE_MAIL|PRIVATE_OTHER/);
+});
+test('product discovery refuses nonempty, composed, constrained and malformed live schemas without invoking any wrapper',async()=>{
+    for(const schema of [
+        {type:'object',properties:{service_name:{type:'string'}}},
+        {type:'object',properties:{},required:['foo']},
+        {type:'object',properties:{},oneOf:[{required:['foo']}]},
+        {type:'object',properties:{},minProperties:1},
+        {type:'object',properties:[]},null
+    ]){
+        const calls=[];
+        const review=await protocol.discoverProgressiveProducts('IN','mock.token',{fetchImpl:async(_url,opts)=>{
+            const body=JSON.parse(opts.body);calls.push(body);
+            if(body.method==='notifications/initialized')return new Response(null,{status:202});
+            const result=body.method==='initialize'?{protocolVersion:'2025-03-26',capabilities:{tools:{}}}:{tools:[{name:'ZohoMCP_listProducts',inputSchema:schema}]};
+            return json({jsonrpc:'2.0',id:body.id,result});
+        }});
+        assert.ok(!calls.some(body=>body.method==='tools/call'));assert.equal(review.productReview.state,'schema_unverified');
+    }
+});
