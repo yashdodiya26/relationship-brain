@@ -6,10 +6,10 @@ const fs=require('node:fs');
 const path=require('node:path');
 const read=file=>fs.readFileSync(path.join(__dirname,'../',file),'utf8');
 const env={ZOHO_MAIL_ENABLED:'true',ZOHO_CLIENT_ID:'client',ZOHO_CLIENT_SECRET:'private',ZOHO_DC:'IN',PUBLIC_BASE_URL:'https://app.test'};
-function loadRoutes(config,query,token){
+function loadRoutes(config,query,token,initialId=null){
  const handlers={};
  const router={get:(url,fn)=>{handlers['GET '+url]=fn},post:(url,fn)=>{handlers['POST '+url]=fn}};
- const mocks={'../zoho/oauth':require('../src/zoho/oauth'),'express':{Router:()=>router},'crypto':{},'googleapis':{},'../db/pool':{query},'../security/crypto':{},'../security/auth':{auditSecurityEvent:async()=>{}},'../gmail/accounts':{getRefreshToken:token||(()=>{throw Error('No token')})}};
+ const mocks={'./zohoConnect':{consumeInitialZohoSync:()=>initialId},'../zoho/oauth':require('../src/zoho/oauth'),'express':{Router:()=>router},'crypto':{},'googleapis':{},'../db/pool':{query},'../security/crypto':{},'../security/auth':{auditSecurityEvent:async()=>{}},'../gmail/accounts':{getRefreshToken:token||(()=>{throw Error('No token')})}};
  const context={module:{exports:{}},require:s=>mocks[s],process:{env:config},URL,console};
  vm.runInNewContext(read('src/routes/connect.js'),context);
  context.module.exports.createConnectRouter();
@@ -29,7 +29,7 @@ test('existing connect page renders separate, tenant-scoped provider actions and
  assert.match(r.html,/method="post" action="\/connect\/zoho"/);
  assert.match(r.html,/data-account-id="2"/);assert.doesNotMatch(r.html,/data-account-id="1"/);
  assert.match(r.html,/action="\/connect\/zoho\/disconnect\/2"/);assert.match(r.html,/action="\/connect\/disconnect\/1"/);
- assert.match(r.html,/Zoho Mail connected successfully/);
+ assert.doesNotMatch(r.html,/Zoho Mail connected successfully/);assert.doesNotMatch(r.html,/data-initial-sync=/); // query alone cannot claim success or initiate work
  assert.match(r.html,/&lt;script&gt;evil&lt;\/script&gt;/);assert.doesNotMatch(r.html,/<script>evil/);
  assert.doesNotMatch(r.html,/ZOHO_CLIENT_SECRET/);
 });
@@ -54,7 +54,45 @@ test('all specific Gmail token and status mutations are provider scoped',async()
 });
 test('sync UI submits exact account ID to authenticated API and renders safe count',async()=>{
  const requests=[];const button={dataset:{accountId:'2'},addEventListener(_,fn){this.click=fn}},status={};
- const ctx={document:{querySelectorAll:()=>[button],getElementById:()=>status},fetch:async(url,opts)=>{requests.push({url,opts});return {ok:true,json:async()=>({fetched:4,imported:3,errors:0})}}};
+ const ctx={document:{querySelectorAll:()=>[button],getElementById:id=>id==='zoho-sync-status-2'?status:null},fetch:async(url,opts)=>{requests.push({url,opts});return {ok:true,json:async()=>url==='/api/zoho/status'?{configured:true,accounts:[{id:2,status:'active'}]}:{fetched:4,imported:3,errors:0}}}};
  vm.runInNewContext(read('src/dashboard/public/zoho-connect.js'),ctx);await button.click();
  assert.equal(requests[0].url,'/api/zoho/sync');assert.equal(requests[0].opts.method,'POST');assert.equal(requests[0].opts.body,'{"accountId":2}');assert.equal(button.disabled,false);assert.match(status.textContent,/3 new messages imported/);
+});
+test('validated first-import intent marks just the matching active account',async()=>{
+ const {handlers}=loadRoutes(env,async()=>({rows:[...accountRows,{id:3,provider:'zoho',email:'other@example.test',status:'active'}]}),null,'2');
+ const r=res();await handlers['GET /connect']({query:{},workspace:{role:'owner'}},r);
+ assert.match(r.html,/data-account-id="2" data-initial-sync="true"/);
+ assert.doesNotMatch(r.html,/data-account-id="3" data-initial-sync="true"/);
+ assert.match(r.html,/first Inbox and Sent import will start automatically/);
+});
+test('initial intent never marks disabled, busy, missing or malformed accounts',async()=>{
+ for(const [config,rows,id] of [[env,accountRows,'999'],[env,accountRows,'2&x=3'],[env,accountRows.map(a=>({...a,busy:true})),'2'],[{...env,ZOHO_MAIL_ENABLED:'false'},accountRows,'2'],[env,accountRows,'1']]){
+   const {handlers}=loadRoutes(config,async()=>({rows}),null,id);
+   const r=res();await handlers['GET /connect']({query:{zoho:'ok'},workspace:{role:'owner'}},r);
+   assert.doesNotMatch(r.html,/data-initial-sync=/);
+   assert.doesNotMatch(r.html,/first Inbox and Sent import will start automatically/);
+ }
+});
+test('auto-import consumes server-rendered marker once and ignores repeated clicks in flight',async()=>{
+ const requests=[],status={},button={dataset:{accountId:'2',initialSync:'true'},addEventListener(_,fn){this.click=fn}};
+ let release;
+ const ctx={document:{querySelectorAll:()=>[button],getElementById:id=>id==='zoho-sync-status-2'?status:null},fetch:(url,opts)=>{
+   requests.push({url,opts});
+   if(url==='/api/zoho/status')return Promise.resolve({ok:true,json:async()=>({configured:true,accounts:[{id:2,status:'active'}]})});
+   return new Promise(resolve=>{release=resolve;});
+ }};
+ vm.runInNewContext(read('src/dashboard/public/zoho-connect.js'),ctx);
+ assert.equal(button.dataset.initialSync,undefined);assert.equal(button.disabled,true);
+ await button.click();assert.equal(requests.length,1);
+ release({ok:true,json:async()=>({imported:5,pending:true,errors:0})});
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(requests.filter(r=>r.url==='/api/zoho/sync').length,1);
+ assert.match(status.textContent,/5 new messages imported.*More Inbox\/Sent pages may remain/);
+ assert.equal(button.disabled,false);
+});
+test('no server-rendered marker means no automatic sync',()=>{
+ const button={dataset:{accountId:'2'},addEventListener(_,fn){this.click=fn}};
+ const ctx={document:{querySelectorAll:()=>[button],getElementById:()=>({})},location:{search:'?zoho=ok&accountId=2'},fetch:()=>{throw Error('Unexpected sync')}};
+ vm.runInNewContext(read('src/dashboard/public/zoho-connect.js'),ctx);
+ assert.equal(button.disabled,undefined);
 });
