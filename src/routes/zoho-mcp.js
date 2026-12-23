@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto=require('node:crypto');
+const {diagnoseImport,encodeDiagnostic,decodeDiagnostic}=require('../zoho/mcpDiagnostic');
 const CALLBACK='/oauth2callback/zoho-mcp';
 const STATE_COOKIE='__Secure-rb_zoho_mcp_state';
 const RESULT_COOKIE='__Secure-rb_zoho_mcp_result';
@@ -69,28 +70,37 @@ function cookie(name,value,path,ttl){
 }
 function setStateCookie(res,value,ttl){res.append('Set-Cookie',cookie(STATE_COOKIE,value,CALLBACK,ttl));}
 function setResultCookie(res,value,ttl){res.append('Set-Cookie',cookie(RESULT_COOKIE,value,'/connect',ttl));}
-function resultFields(status,dc,toolCount,exp,nonce){
+function resultFields(status,dc,toolCount,exp,nonce,diagnostic=null){
     if(!STATUS.has(status)||!(dc===null||Object.hasOwn(ACCOUNTS,dc)))return null;
     if(['verified','saved'].includes(status)&&(!dc||!Number.isSafeInteger(toolCount)||toolCount<0||toolCount>1000))return null;
     if(!['verified','saved'].includes(status)&&toolCount!==null)return null;
-    return [status,dc||'-',toolCount===null?'-':String(toolCount),exp,nonce];
+    const fields=[status,dc||'-',toolCount===null?'-':String(toolCount),exp,nonce];
+    if(diagnostic!==null){
+        const encoded=encodeDiagnostic(diagnostic);
+        if(!['verified','saved'].includes(status)||!encoded)return null;
+        fields.push(encoded);
+    }
+    return fields;
 }
-function createResult(workspace,session,status,dc,toolCount,sign,now=Date.now()){
+function createResult(workspace,session,status,dc,toolCount,sign,now=Date.now(),diagnostic=null){
     if(!session)return null;
-    const fields=resultFields(status,dc,toolCount,String(now+RESULT_TTL_MS),random());
+    const fields=resultFields(status,dc,toolCount,String(now+RESULT_TTL_MS),random(),diagnostic);
     if(!fields)return null;
     return [...fields,signature(sign,'rb-zoho-mcp-result-v1',workspace,session,fields)].join('.');
 }
 function readResult(workspace,session,value,sign,safeEqual,now=Date.now()){
-    if(!session||typeof value!=='string'||value.length>300)return null;
+    if(!session||typeof value!=='string'||value.length>800)return null;
     const fields=value.split('.');
-    if(fields.length!==6)return null;
-    const [status,rawDc,count,exp,nonce,sig]=fields;
+    if(fields.length!==6&&fields.length!==7)return null;
+    const [status,rawDc,count,exp,nonce]=fields;
+    const sig=fields.at(-1);
+    const diagnostic=fields.length===7?decodeDiagnostic(fields[5]):null;
+    if(fields.length===7&&!diagnostic)return null;
     const dc=rawDc==='-'?null:rawDc;
     const toolCount=count==='-'?null:/^(0|[1-9]\d{0,3})$/.test(count)?Number(count):NaN;
-    if(!expiresIn(exp,now,RESULT_TTL_MS)||!SAFE43.test(nonce)||!SAFE43.test(sig)||!resultFields(status,dc,toolCount,exp,nonce))return null;
-    if(!safeEqual(sig,signature(sign,'rb-zoho-mcp-result-v1',workspace,session,fields.slice(0,5))))return null;
-    return {status,dc,toolCount};
+    if(!expiresIn(exp,now,RESULT_TTL_MS)||!SAFE43.test(nonce)||!SAFE43.test(sig)||!resultFields(status,dc,toolCount,exp,nonce,diagnostic))return null;
+    if(!safeEqual(sig,signature(sign,'rb-zoho-mcp-result-v1',workspace,session,fields.slice(0,-1))))return null;
+    return diagnostic?{status,dc,toolCount,diagnostic}:{status,dc,toolCount};
 }
 function safeHeaders(res){
     res.setHeader('Cache-Control','no-store');
@@ -192,8 +202,8 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
         if(!scoped(pool,req))return res.sendStatus(403);
         const cookies=parseCookies(req),session=binding(cookies);
         if(!session)return res.sendStatus(403);
-        const finish=(status,dc=null,toolCount=null)=>{
-            const value=createResult(req.workspace,session,status,dc,toolCount,sign);
+        const finish=(status,dc=null,toolCount=null,diagnostic=null)=>{
+            const value=createResult(req.workspace,session,status,dc,toolCount,sign,Date.now(),diagnostic);
             if(value)setResultCookie(res,value,RESULT_TTL_MS);
             return res.redirect(303,'/connect?zoho_mcp=result');
         };
@@ -218,16 +228,16 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
                     await grants.save(req.workspace,dc,renewed.refreshToken,query.state);
                     // This is only an OAuth grant; mailbox identity and safe
                     // import capability have not been verified.
-                    return finish('saved',dc,tools.length);
+                    return finish('saved',dc,tools.length,diagnoseImport(dc,tools));
                 }catch(_){return finish('unavailable',dc);}
             }
             const tokens=await protocol.exchangeCode(dc,{code:query.code,verifier:intent.verifier,fetchImpl});
             if(typeof tokens?.accessToken!=='string'||!tokens.accessToken)return finish('error',dc);
-            const tools=await protocol.discoverTools(dc,tokens.accessToken,{fetchImpl});
+            const tools=await protocol.discoverTools(dc,tokens.accessToken,{fetchImpl,includeSchemas:true});
             if(!Array.isArray(tools)||tools.length>1000)return finish('error',dc);
-            // Only a bounded count is rendered after discovery. Results never
-            // contain server-supplied names/descriptions, credentials or mail.
-            return finish('verified',dc,tools.length);
+            // Only the bounded count and safe contract diagnostic are returned.
+            // Raw tool definitions, arbitrary names, credentials and mail never leave the server.
+            return finish('verified',dc,tools.length,diagnoseImport(dc,tools));
         }catch(_){
             return finish('error',dc);
         }

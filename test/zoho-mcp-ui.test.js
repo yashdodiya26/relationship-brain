@@ -11,6 +11,7 @@ async function render({regions=['IN','US'],result=null,query={},rows=[],persiste
  const mocks={
    express:{Router:()=>({get:(p,h)=>handlers[p]=h,post:()=>{}})},
    crypto:{},googleapis:{},'../db/pool':{query:async()=>({rows})},'../security/crypto':{},'../security/auth':{},'../gmail/accounts':{},
+   '../zoho/mcpDiagnostic':require('../src/zoho/mcpDiagnostic'),
    './zoho-mcp':{availableZohoMcpRegions:()=>regions,consumeZohoMcpResult:async()=>result,availableZohoMcpPersistenceRegions:()=>persistenceRegions,listZohoMcpGrants:async()=>{if(grantsError)throw Error('unavailable');return grants}}
  };
  const context={module:{exports:{}},require:name=>mocks[name],process:{env:{}},URL,console};
@@ -90,4 +91,20 @@ test('saved confirmation accurately distinguishes grant from mailbox connectivit
  assert.match(saved.html,/Mailbox identity, email import and automatic sync are not enabled yet/);
  const unavailable=await render({result:{status:'unavailable',dc:'IN'}});
  assert.match(unavailable.html,/Ongoing authorization could not be verified or saved/);
+});
+
+
+test('signed diagnostic reports explain unavailable import without showing arbitrary metadata',async()=>{
+ const report={state:'MISSING_READ_TOOLS',missing:['getMessageContent'],schemaFingerprints:{}};
+ const missing=await render({result:{status:'verified',dc:'IN',toolCount:4,diagnostic:report}});
+ assert.match(missing.html,/Zoho email import: not enabled/);
+ assert.match(missing.html,/Expected read tools not confirmed: getMessageContent/);
+ assert.match(missing.html,/No mailbox calls were made/);
+ const names=require('../src/zoho/mcpImportContract').REQUIRED_TOOLS;
+ const fingerprints=Object.fromEntries(names.map(name=>[name,'a'.repeat(64)]));
+ const complete=await render({result:{status:'saved',dc:'IN',toolCount:5,diagnostic:{state:'REVIEW_REQUIRED',missing:[],schemaFingerprints:fingerprints}}});
+ assert.match(complete.html,/Engineering review of the contract and response fixtures is still required/);
+ assert.match(complete.html,/Read tool schema fingerprints for engineering review/);
+ const invalid=await render({result:{status:'verified',dc:'IN',toolCount:1,diagnostic:{state:'MISSING_READ_TOOLS',missing:['<script>evil</script>'],schemaFingerprints:{}}}});
+ assert.doesNotMatch(invalid.html,/<script>evil|Expected read tools not confirmed/);
 });

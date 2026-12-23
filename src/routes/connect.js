@@ -7,6 +7,7 @@ const { encrypt } = require('../security/crypto');
 const { sign, safeEqual, parseCookies, cookieString, auditSecurityEvent } = require('../security/auth');
 const { getRefreshToken } = require('../gmail/accounts');
 const {consumeZohoMcpResult,availableZohoMcpRegions,availableZohoMcpPersistenceRegions,listZohoMcpGrants}=require('./zoho-mcp');
+const {encodeDiagnostic,decodeDiagnostic}=require('../zoho/mcpDiagnostic');
 
 // Least privilege: read-only mail access. (No send, no modify, no calendar.)
 const GMAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.readonly'];
@@ -23,16 +24,30 @@ const MESSAGES = {
 };
 
 const REGION_LABELS=Object.freeze({IN:'India',US:'United States'});
+function renderZohoImportDiagnostic(report){
+    const safe=decodeDiagnostic(encodeDiagnostic(report));
+    if(!safe)return '';
+    const explanation={
+        INVALID_DISCOVERY:'The provider metadata could not be validated.',
+        MISSING_READ_TOOLS:'The required read tool names were not all found. The provider contract still needs review.',
+        UNVERIFIED_SCHEMAS:'The read tool names were found, but their schemas could not be verified.',
+        REVIEW_REQUIRED:'All required documented read tool names and schemas were discovered. Engineering review of the contract and response fixtures is still required.',
+        CONTRACT_MATCHED:'The tool metadata matches the reviewed contract. Mailbox identity and import implementation still need verification.'
+    }[safe.state];
+    const missing=safe.missing.length?`<p>Expected read tools not confirmed: ${safe.missing.map(esc).join(', ')}.</p>`:'';
+    const fingerprints=Object.entries(safe.schemaFingerprints).map(([name,hash])=>`<li><strong>${esc(name)}</strong>: <code style="overflow-wrap:anywhere">${esc(hash)}</code></li>`).join('');
+    return `<div class="notice warning" role="status"><strong>Zoho email import: not enabled</strong><p>${explanation}</p>${missing}${fingerprints?`<details><summary>Read tool schema fingerprints for engineering review</summary><ul>${fingerprints}</ul></details>`:''}<p>Only tool metadata was checked. No mailbox calls were made.</p></div>`;
+}
 function renderZohoMcpResult(result){
     if(!result)return '';
     const region=Object.hasOwn(REGION_LABELS,result.dc)?REGION_LABELS[result.dc]:null;
     if(result.status==='verified'&&region){
         const count=Number.isSafeInteger(result.toolCount)&&result.toolCount>=0?result.toolCount:null;
         const detail=count===null?'':` Discovered ${count} available MCP tool${count===1?'':'s'}.`;
-        return `<div class="notice success" role="status"><strong>Zoho Mail MCP consent verified · ${region}</strong><p>Capability discovery completed.${detail} No mailbox content was imported and no persistent connection was saved.</p></div>`;
+        return `<div class="notice success" role="status"><strong>Zoho Mail MCP consent verified · ${region}</strong><p>Capability discovery completed.${detail} No mailbox content was imported and no persistent connection was saved.</p></div>${renderZohoImportDiagnostic(result.diagnostic)}`;
     }
     if(result.status==='saved'&&region){
-        return `<div class="notice success" role="status"><strong>Ongoing authorization saved · ${region}</strong><p>Token refresh verified. Mailbox identity, email import and automatic sync are not enabled yet.</p></div>`;
+        return `<div class="notice success" role="status"><strong>Ongoing authorization saved · ${region}</strong><p>Token refresh verified. Mailbox identity, email import and automatic sync are not enabled yet.</p></div>${renderZohoImportDiagnostic(result.diagnostic)}`;
     }
     const messages={unavailable:'Ongoing authorization could not be verified or saved. No new authorization was stored.',denied:'Consent was not approved.',state:'The secure consent session expired or could not be verified.',error:'Zoho Mail MCP verification could not be completed.'};
     const message=Object.hasOwn(messages,result.status)?messages[result.status]:null;
