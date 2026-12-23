@@ -1,6 +1,7 @@
 'use strict';
 
 const {createHash}=require('node:crypto');
+const {REQUIRED_TOOLS}=require('./mcpImportContract');
 // Official Zoho progressive server documents these five operations. The
 // singular execution name is also listed in the official Claude marketplace.
 // This module reviews metadata ONLY; none of these tools are called here.
@@ -17,17 +18,166 @@ const IDS=new Set([
     'productKey','product_key','featureKey','feature_key','toolKey','tool_key','include','includeSchema','include_schema','type','value',
     'toolParams','tool_params','toolArguments','tool_arguments','request','requestBody','request_body','path','pathParams','path_params','queryParams','query_params','bodyParams','body_params',
     'module','moduleName','module_name','scope','fields','required','options','headers','variables','inputSchema','input_schema','method',
-    'groups','groupName','group_name','parent_group','parentGroup','service_names','serviceNames'
+    'groups','groupName','group_name','parent_group','parentGroup','service_names','serviceNames',
+    'message_id','messageId','folder_id','folderId','start','startIndex','start_index','endIndex','end_index','sort','sortBy','sort_by','sortOrder','sort_order','searchKey','search_key','fromDate','from_date','toDate','to_date','includeContent','include_content','receivedTime','received_time','from','to','includeBlockContent','include_block_content'
 ]);
 const TYPE=Object.freeze(['object','array','string','number','integer','boolean','null','unknown']);
 const HASH=/^[a-f0-9]{64}$/;
 const MAX_FIELDS=6;
 const MAIL_SERVICE_NAMES=Object.freeze(['mail','Mail','ZohoMail','zohomail','Zoho Mail','zoho_mail','ZOHO_MAIL']);
 const PRODUCT_STATES=new Set(['mail_found','not_confirmed','schema_unverified','unavailable']);
+const MAIL_STAGES=new Set(['features_unverified','tools_unverified','tools_incomplete','schemas_unverified','schemas_discovered','metadata_error']);
+function mailReviewValid(review){
+    if(!plainObject(review)||Object.keys(review).length!==3||!MAIL_STAGES.has(review.stage)||
+       !Array.isArray(review.tools)||!Array.isArray(review.schemas)||review.tools.length>REQUIRED_TOOLS.length||review.schemas.length>REQUIRED_TOOLS.length)return false;
+    if(review.tools.some((name,i)=>!REQUIRED_TOOLS.includes(name)||(i>0&&REQUIRED_TOOLS.indexOf(name)<=REQUIRED_TOOLS.indexOf(review.tools[i-1]))))return false;
+    if(!validateRows(review.schemas,REQUIRED_TOOLS)||review.schemas.some(row=>!review.tools.includes(row[0])))return false;
+    return review.stage!=='schemas_discovered'||(review.tools.length===REQUIRED_TOOLS.length&&review.schemas.length===REQUIRED_TOOLS.length&&review.schemas.every(row=>!!row[1]));
+}
 function productReviewValid(review){
-    if(!plainObject(review)||!PRODUCT_STATES.has(review.state)||Object.keys(review).length!==2)return false;
+    if(!plainObject(review)||!PRODUCT_STATES.has(review.state))return false;
+    const mail=Object.hasOwn(review,'mailReview');
+    if(Object.keys(review).length!==(mail?3:2)||mail&&(review.state!=='mail_found'||!mailReviewValid(review.mailReview)))return false;
     return review.state==='mail_found'?MAIL_SERVICE_NAMES.includes(review.serviceName):review.serviceName===null;
 }
+function validArgs(schema,args){
+    if(!plainObject(schema)||schema.type!=='object'||!plainObject(schema.properties)||!plainObject(args)||
+       !Array.isArray(schema.required??[])||!(schema.required??[]).every(k=>typeof k==='string')||
+       !(schema.required??[]).every(k=>Object.hasOwn(args,k)))return false;
+    const common=['title','description','$schema','default','examples'];
+    const envelope=new Set([...common,'type','properties','required','additionalProperties']);
+    if(!Object.keys(schema).every(k=>envelope.has(k))||(schema.additionalProperties!==undefined&&typeof schema.additionalProperties!=='boolean'))return false;
+    function matches(rule,value){
+        if(!plainObject(rule))return false;
+        const allowed=new Set([...common,'type','enum','const','minLength','maxLength','minItems','maxItems','items','uniqueItems','minimum','maximum']);
+        if(!Object.keys(rule).every(k=>allowed.has(k)))return false;
+        if(Object.hasOwn(rule,'enum')&&(!Array.isArray(rule.enum)||!rule.enum.includes(value)))return false;
+        if(Object.hasOwn(rule,'const')&&rule.const!==value)return false;
+        if(rule.type==='string')return typeof value==='string'&&
+            (rule.minLength===undefined||Number.isInteger(rule.minLength)&&value.length>=rule.minLength)&&
+            (rule.maxLength===undefined||Number.isInteger(rule.maxLength)&&value.length<=rule.maxLength)&&
+            ['minItems','maxItems','items','uniqueItems','minimum','maximum'].every(k=>!Object.hasOwn(rule,k));
+        if(rule.type==='integer'||rule.type==='number')return Number.isSafeInteger(value)&&
+            (rule.minimum===undefined||Number.isFinite(rule.minimum)&&value>=rule.minimum)&&
+            (rule.maximum===undefined||Number.isFinite(rule.maximum)&&value<=rule.maximum)&&
+            ['minItems','maxItems','items','uniqueItems','minLength','maxLength'].every(k=>!Object.hasOwn(rule,k));
+        if(rule.type==='array')return Array.isArray(value)&&value.length<=REQUIRED_TOOLS.length&&
+            (rule.minItems===undefined||Number.isInteger(rule.minItems)&&value.length>=rule.minItems)&&
+            (rule.maxItems===undefined||Number.isInteger(rule.maxItems)&&value.length<=rule.maxItems)&&
+            (rule.uniqueItems===undefined||typeof rule.uniqueItems==='boolean'&&(!rule.uniqueItems||new Set(value).size===value.length))&&
+            value.every(v=>matches(rule.items,v))&&['minimum','maximum','minLength','maxLength'].every(k=>!Object.hasOwn(rule,k));
+        return false;
+    }
+    return Object.keys(args).every(k=>Object.hasOwn(schema.properties,k)&&matches(schema.properties[k],args[k]));
+}
+function planMetadataArgs(tools,name,serviceName,toolNames=[]){
+    if(!['ZohoMCP_getFeatures','ZohoMCP_listTools','ZohoMCP_getSchema'].includes(name)||
+       !MAIL_SERVICE_NAMES.includes(serviceName)||!Array.isArray(tools))return null;
+    const matches=tools.filter(tool=>tool?.name===name);
+    if(matches.length!==1)return null;
+    const schema=matches[0].inputSchema;
+    if(!plainObject(schema?.properties)||!Array.isArray(schema.required??[]))return null;
+    const serviceKeys=['service_name','serviceName'].filter(k=>Object.hasOwn(schema.properties,k));
+    if(serviceKeys.length!==1)return null;
+    const args={[serviceKeys[0]]:serviceName};
+    if(name==='ZohoMCP_listTools'&&(schema.required??[]).includes('page'))args.page=1;
+    if(name==='ZohoMCP_getSchema'){
+        if(!Array.isArray(toolNames)||!toolNames.length||toolNames.length>REQUIRED_TOOLS.length||
+           new Set(toolNames).size!==toolNames.length||toolNames.some(v=>!REQUIRED_TOOLS.includes(v)))return null;
+        const keys=['tool_names','toolNames','tool_name','toolName'].filter(k=>Object.hasOwn(schema.properties,k));
+        if(keys.length!==1)return null;
+        const key=keys[0],rule=schema.properties[key];
+        if(rule?.type==='array')args[key]=toolNames;
+        else if(rule?.type==='string'&&toolNames.length===1)args[key]=toolNames[0];
+        else return null;
+    }
+    return validArgs(schema,args)?args:null;
+}
+function metadataObjects(result){
+    if(!plainObject(result)||result.isError===true)return null;
+    const roots=[];
+    if(result.structuredContent!==undefined)roots.push(result.structuredContent);
+    if(Array.isArray(result.content))for(const entry of result.content){
+        if(entry?.type==='text'&&typeof entry.text==='string'&&entry.text.length<=65536){
+            try{roots.push(JSON.parse(entry.text));}catch(_){}
+        }
+    }
+    if(!roots.length)return null;
+    let count=0;const objects=[];
+    function scan(value,depth){
+        if(++count>3000||depth>16)throw Error('Bounded metadata review');
+        if(Array.isArray(value)){for(const v of value)scan(v,depth+1);return;}
+        if(!plainObject(value))return;
+        objects.push(value);
+        for(const v of Object.values(value))if(v&&typeof v==='object')scan(v,depth+1);
+    }
+    try{for(const root of roots)scan(root,0);return objects;}catch(_){return null;}
+}
+function readMailTools(result){
+    const objects=metadataObjects(result);
+    if(!objects)return null;
+    const names=new Set();
+    for(const item of objects){
+        for(const k of ['tool_name','toolName'])if(REQUIRED_TOOLS.includes(item[k]))names.add(item[k]);
+        // A conventional tools[] list may contain bare names or tool objects;
+        // no arbitrary result content or names survive.
+        for(const k of ['tools','tool_names','toolNames'])if(Array.isArray(item[k]))for(const tool of item[k]){
+            const name=typeof tool==='string'?tool:tool?.name??tool?.tool_name??tool?.toolName;
+            if(REQUIRED_TOOLS.includes(name))names.add(name);
+        }
+    }
+    return REQUIRED_TOOLS.filter(name=>names.has(name));
+}
+function readMailSchemas(result,expected){
+    const objects=metadataObjects(result);
+    if(!objects)return null;
+    const byName=new Map();
+    for(const item of objects){
+        const name=item.tool_name??item.toolName??item.name;
+        if(!expected.includes(name))continue;
+        const schema=item.inputSchema??item.input_schema??item.schema;
+        const row=[name,...shape(schema)];
+        if(!row[1])continue;
+        if(byName.has(name)&&JSON.stringify(byName.get(name))!==JSON.stringify(row))return null;
+        byName.set(name,row);
+    }
+    return REQUIRED_TOOLS.filter(name=>byName.has(name)).map(name=>byName.get(name));
+}
+async function reviewMailMetadata(tools,serviceName,call){
+    let review={stage:'features_unverified',tools:[],schemas:[]};
+    const features=planMetadataArgs(tools,'ZohoMCP_getFeatures',serviceName);
+    if(!features)return review;
+    try{
+        if(!metadataObjects(await call('ZohoMCP_getFeatures',features)))return {...review,stage:'metadata_error'};
+        review.stage='tools_unverified';
+        const list=planMetadataArgs(tools,'ZohoMCP_listTools',serviceName);
+        if(!list)return review;
+        const names=readMailTools(await call('ZohoMCP_listTools',list));
+        if(!names)return {...review,stage:'metadata_error'};
+        review={stage:'tools_incomplete',tools:names,schemas:[]};
+        if(!names.length)return review;
+        let args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,names);
+        review.stage='schemas_unverified';
+        if(args){
+            const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),names);
+            if(!rows)return {...review,stage:'metadata_error'};
+            review.schemas=rows;
+        }else{
+            // Singular schema request if explicitly supported. Upper bound is
+            // at most five fixed read tool names, sharing the MCP deadline.
+            for(const name of names){
+                args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,[name]);
+                if(!args)return review;
+                const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),[name]);
+                if(!rows)return {...review,stage:'metadata_error'};
+                review.schemas.push(...rows);
+            }
+        }
+        if(names.length===REQUIRED_TOOLS.length&&review.schemas.length===REQUIRED_TOOLS.length)review.stage='schemas_discovered';
+        return review;
+    }catch(_){return {...review,stage:'metadata_error'};}
+}
+
 function canListProducts(tools){
     if(!Array.isArray(tools))return false;
     const matches=tools.filter(tool=>tool?.name==='ZohoMCP_listProducts');
@@ -92,23 +242,26 @@ function reviewProgressive(tools){
     const rows=WRAPPERS.filter(n=>recognized.has(n)).map(name=>[name,...shape(recognized.get(name).inputSchema)]);
     return {state:'PROGRESSIVE_REVIEW_REQUIRED',wrappers:rows};
 }
-function encodeProgressive(report){
-    if(!report||report.state!=='PROGRESSIVE_REVIEW_REQUIRED'||!Array.isArray(report.wrappers)||
-       !report.wrappers.length||report.wrappers.length>WRAPPERS.length)return null;
+function validateRows(rows,allowed){
+    if(!Array.isArray(rows)||rows.length>allowed.length)return false;
     let last=-1;
-    for(const row of report.wrappers){
-        if(!Array.isArray(row)||row.length!==4)return null;
+    for(const row of rows){
+        if(!Array.isArray(row)||row.length!==4)return false;
         const [name,hash,fields,hidden]=row;
-        const pos=WRAPPERS.indexOf(name);
+        const pos=allowed.indexOf(name);
         if(pos<=last||!(hash===''||typeof hash==='string'&&HASH.test(hash))||!Array.isArray(fields)||fields.length>MAX_FIELDS||
-          !Number.isSafeInteger(hidden)||hidden<0||hidden>999||(!hash&&fields.length))return null;
+          !Number.isSafeInteger(hidden)||hidden<0||hidden>999||(!hash&&fields.length))return false;
         last=pos;
         let prev='';
         for(const f of fields){
-            if(!Array.isArray(f)||f.length!==3||!IDS.has(f[0])||f[0]<=prev||!TYPE.includes(f[1])||![0,1].includes(f[2]))return null;
+            if(!Array.isArray(f)||f.length!==3||!IDS.has(f[0])||f[0]<=prev||!TYPE.includes(f[1])||![0,1].includes(f[2]))return false;
             prev=f[0];
         }
     }
+    return true;
+}
+function encodeProgressive(report){
+    if(!report||report.state!=='PROGRESSIVE_REVIEW_REQUIRED'||!Array.isArray(report.wrappers)||!report.wrappers.length||!validateRows(report.wrappers,WRAPPERS))return null;
     const withProduct=Object.hasOwn(report,'productReview');
     if(withProduct&&!productReviewValid(report.productReview))return null;
     const encoded=(withProduct?'P2~':'P~')+Buffer.from(JSON.stringify(withProduct?[report.wrappers,report.productReview]:report.wrappers)).toString('base64url');
@@ -124,4 +277,4 @@ function decodeProgressive(encoded){
         return encodeProgressive(report)===encoded?report:null;
     }catch(_){return null;}
 }
-module.exports={WRAPPERS,reviewProgressive,encodeProgressive,decodeProgressive,canListProducts,readProductReview,productReviewValid};
+module.exports={WRAPPERS,reviewProgressive,encodeProgressive,decodeProgressive,canListProducts,readProductReview,productReviewValid,planMetadataArgs,reviewMailMetadata,validArgs};

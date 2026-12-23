@@ -200,7 +200,13 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
             const review=await protocol.discoverProgressiveProducts(dc,accessToken,{fetchImpl});
             const tools=review?.tools;
             if(!Array.isArray(tools)||tools.length>1000)return finish('review_error');
-            return finish('reviewed',tools.length,diagnoseImport(dc,tools,review.productReview));
+            const report=diagnoseImport(dc,tools,review.productReview);
+            const encoded=encodeDiagnostic(report);
+            if(!encoded)return finish('review_error');
+            // The parent release will add the optional DB column/store API.
+            // The passed value is the same bounded sanitized signed report.
+            if(typeof grants.recordReview==='function')await grants.recordReview(req.workspace,dc,encoded);
+            return finish('reviewed',tools.length,report);
         }catch(_){
             // No provider error, token or mailbox content leaves the server.
             return finish('review_error');

@@ -16,6 +16,14 @@ function diagnoseImport(region,tools,productReview){
         const progressive=reviewProgressive(tools);
         if(progressive&&productReview!==undefined)progressive.productReview=productReview;
         if(encodeProgressive(progressive))return progressive;
+        // Prioritize read-schema review over wrapper details if both exceed
+        // the signed cookie bound. Only remove structural field names.
+        if(progressive?.productReview?.mailReview){
+            progressive.wrappers=progressive.wrappers.map(([name,hash,fields,hidden])=>[name,hash,[],Math.min(999,hidden+fields.length)]);
+            if(encodeProgressive(progressive))return progressive;
+            progressive.productReview.mailReview.schemas=progressive.productReview.mailReview.schemas.map(([name,hash,fields,hidden])=>[name,hash,fields.slice(0,3),Math.min(999,hidden+Math.max(0,fields.length-3))]);
+            if(encodeProgressive(progressive))return progressive;
+        }
     }
     return {state:contract.state,missing:discovered.missing,schemaFingerprints:discovered.schemaFingerprints};
 }

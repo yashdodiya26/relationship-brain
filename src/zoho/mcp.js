@@ -3,7 +3,7 @@
 // Public OAuth client registered for the exact production callback. No secret
 // or customer-specific API credentials are used. All network destinations
 // are fixed official Zoho endpoints; callback input never selects a URL.
-const {canListProducts,readProductReview}=require('./mcpProgressiveReview');
+const {canListProducts,readProductReview,planMetadataArgs,reviewMailMetadata}=require('./mcpProgressiveReview');
 const CLIENT_ID='1000.74OGCXOVDQ7CEELAD7VUSDCCDS433P';
 const REDIRECT_URI='https://relationship-brain-seven.vercel.app/oauth2callback/zoho-mcp';
 const SCOPE='ZohoMCP.tool.execute';
@@ -194,12 +194,20 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
     if(!accessToken(token))throw new ZohoMcpError('ZOHO_MCP_TOKEN');
     const deadline=Date.now()+DISCOVERY_DEADLINE;
     let sessionId=null,protocolVersion=null;
+    let confirmedService=null,reviewedTools=null;
     async function request(method,id,params={}){
         // No application or provider input can choose a method here. Only the
         // initialization handshake and read-only metadata listing are allowed.
         const listProducts=reviewProducts&&method==='tools/call'&&params?.name==='ZohoMCP_listProducts'&&
             params.arguments&&typeof params.arguments==='object'&&!Array.isArray(params.arguments)&&Object.keys(params.arguments).length===0;
-        if(!['initialize','notifications/initialized','tools/list'].includes(method)&&!listProducts)throw new ZohoMcpError();
+        const metadataNames=['ZohoMCP_getFeatures','ZohoMCP_listTools','ZohoMCP_getSchema'];
+        let planned=null;
+        if(reviewProducts&&method==='tools/call'&&metadataNames.includes(params?.name)&&confirmedService&&reviewedTools){
+            const toolNames=params?.arguments?.tool_names??params?.arguments?.toolNames??params?.arguments?.tool_name??params?.arguments?.toolName;
+            planned=planMetadataArgs(reviewedTools,params.name,confirmedService,typeof toolNames==='string'?[toolNames]:toolNames??[]);
+        }
+        const metadataCall=planned!==null&&JSON.stringify(planned)===JSON.stringify(params.arguments);
+        if(!['initialize','notifications/initialized','tools/list'].includes(method)&&!listProducts&&!metadataCall)throw new ZohoMcpError();
         const remaining=Math.min(REQUEST_TIMEOUT,deadline-Date.now());
         if(remaining<1)throw new ZohoMcpError('ZOHO_MCP_TIMEOUT');
         const headers={Authorization:'Bearer '+token,Accept:'application/json, text/event-stream','Content-Type':'application/json'};
@@ -257,6 +265,11 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
                         // tool name, no executeTool(s), no mailbox access.
                         const product=await request('tools/call',1000,{name:'ZohoMCP_listProducts',arguments:{}});
                         productReview=readProductReview(product);
+                        if(productReview.state==='mail_found'){
+                            confirmedService=productReview.serviceName;reviewedTools=tools;
+                            let metadataId=1001;
+                            productReview.mailReview=await reviewMailMetadata(tools,confirmedService,(name,args)=>request('tools/call',metadataId++,{name,arguments:args}));
+                        }
                     }catch(_){productReview={state:'unavailable',serviceName:null};}
                 }
                 return {tools,productReview};
