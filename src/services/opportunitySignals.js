@@ -1,5 +1,6 @@
 'use strict';
-const {allowedWorkspace,visibleText}=require('./actionSignals');
+const {hasTenantReadScope}=require('./tenantReadScope');
+const {visibleText}=require('./actionSignals');
 const WINDOW_DAYS=30;
 const SCAN_LIMIT=500;
 const DISPLAY_LIMIT=30;
@@ -54,7 +55,7 @@ function extractOpportunity(row){
 }
 
 async function loadOpportunitySignals(pool,workspace,now=new Date()){
-    if(!allowedWorkspace(workspace)||pool.currentWorkspace()?.id!==workspace.id){
+    if(!hasTenantReadScope(pool,workspace)){
         const e=new Error('Workspace administrator required');e.code='FORBIDDEN';throw e;
     }
     const asOf=new Date(now);

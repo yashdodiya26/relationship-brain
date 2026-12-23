@@ -1,6 +1,6 @@
 'use strict';
 
-const {canUseTenantRole}=require('../security/workspaceAccess');
+const {hasTenantReadScope}=require('./tenantReadScope');
 const MAX_ID=2147483647;
 class InboxError extends Error {constructor(status,message){super(message);this.status=status;}}
 const CHANNELS=new Set(['gmail','whatsapp']);
@@ -20,8 +20,7 @@ function parseQuery(query={}){
     return {channel,search:search.trim(),before,limit};
 }
 function gate(pool,workspace){
-    const current=pool.currentWorkspace();
-    if(!canUseTenantRole(workspace)||!canUseTenantRole(current)||current.id!==workspace.id||current.role!==workspace.role)
+    if(!hasTenantReadScope(pool,workspace))
         throw new InboxError(403,'Workspace administrator required');
 }
 // Skip group and broadcast records, including imported WhatsApp identifiers.
