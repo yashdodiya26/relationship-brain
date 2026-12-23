@@ -145,3 +145,21 @@ test('only explicit lease contention is busy; reconnect is reported as a failure
     assert.equal(reconnectRes.body.busy,0);
     assert.equal(reconnectRes.body.errors,1);
 });
+
+test('deployment wires protected cron before interactive session and migration is additive',()=>{
+    const fs=require('node:fs');
+    const path=require('node:path');
+    const read=p=>fs.readFileSync(path.resolve(__dirname,'..',p),'utf8');
+    const server=read('src/dashboard/server.js');
+    const mount=server.indexOf('mountZohoScheduledSync(app,pool)');
+    const session=server.indexOf('app.use(requireAuth)');
+    assert.ok(mount>=0&&session>mount,'cron uses server bearer before session authentication');
+    const config=JSON.parse(read('vercel.json'));
+    assert.equal(config.crons.filter(c=>c.path==='/api/cron/zoho').length,1);
+    assert.ok(config.crons.some(c=>c.path==='/api/cron/sync'),'keep existing Gmail schedule');
+    const migration=read('src/db/migrations/010_zoho_background_sync.sql');
+    assert.match(migration,/ALTER TABLE public\.email_accounts ADD COLUMN IF NOT EXISTS zoho_last_worker_at timestamptz/i);
+    assert.match(migration,/CREATE INDEX IF NOT EXISTS idx_email_accounts_zoho_worker/i);
+    assert.doesNotMatch(migration,/\bDROP\b|\bDELETE\b|\bTRUNCATE\b/i);
+    assert.match(read('.env.example'),/^ZOHO_BACKGROUND_SYNC_ENABLED=false$/m);
+});
