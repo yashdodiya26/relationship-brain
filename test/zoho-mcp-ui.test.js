@@ -108,3 +108,15 @@ test('signed diagnostic reports explain unavailable import without showing arbit
  const invalid=await render({result:{status:'verified',dc:'IN',toolCount:1,diagnostic:{state:'MISSING_READ_TOOLS',missing:['<script>evil</script>'],schemaFingerprints:{}}}});
  assert.doesNotMatch(invalid.html,/<script>evil|Expected read tools not confirmed/);
 });
+
+test('progressive wrapper report shows only reviewed structural metadata without implying email access',async()=>{
+ const {diagnoseImport}=require('../src/zoho/mcpDiagnostic');
+ const diagnostic=diagnoseImport('IN',[{name:'ZohoMCP_listTools',inputSchema:{type:'object',properties:{productName:{type:'string',default:'PRIVATE_X'},'private@company.test':{type:'string'}},required:['productName']}}]);
+ const res=await render({result:{status:'verified',dc:'IN',toolCount:5,diagnostic}});
+ assert.match(res.html,/Progressive Zoho MCP wrapper tools detected/);
+ assert.match(res.html,/ZohoMCP_listTools/);
+ assert.match(res.html,/productName \(string, required\)/);
+ assert.match(res.html,/1 other field\(s\) withheld/);
+ assert.match(res.html,/No mailbox calls were made/);
+ assert.doesNotMatch(res.html,/PRIVATE_X|private@company.test/);
+});

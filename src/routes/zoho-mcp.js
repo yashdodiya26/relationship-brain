@@ -89,7 +89,7 @@ function createResult(workspace,session,status,dc,toolCount,sign,now=Date.now(),
     return [...fields,signature(sign,'rb-zoho-mcp-result-v1',workspace,session,fields)].join('.');
 }
 function readResult(workspace,session,value,sign,safeEqual,now=Date.now()){
-    if(!session||typeof value!=='string'||value.length>800)return null;
+    if(!session||typeof value!=='string'||value.length>3200)return null;
     const fields=value.split('.');
     if(fields.length!==6&&fields.length!==7)return null;
     const [status,rawDc,count,exp,nonce]=fields;

@@ -1,6 +1,7 @@
 'use strict';
 
 const {REQUIRED_TOOLS,inspectImportCapabilities,getImportContractStatus}=require('./mcpImportContract');
+const {reviewProgressive,encodeProgressive,decodeProgressive}=require('./mcpProgressiveReview');
 const STATES=new Set(['INVALID_DISCOVERY','MISSING_READ_TOOLS','UNVERIFIED_SCHEMAS','REVIEW_REQUIRED','CONTRACT_MATCHED']);
 const FINGERPRINT=/^[a-f0-9]{64}$/;
 const all=(1<<REQUIRED_TOOLS.length)-1;
@@ -11,10 +12,15 @@ const all=(1<<REQUIRED_TOOLS.length)-1;
 function diagnoseImport(region,tools){
     const discovered=inspectImportCapabilities(region,tools);
     const contract=getImportContractStatus(region,tools);
+    if(contract.state==='MISSING_READ_TOOLS'){
+        const progressive=reviewProgressive(tools);
+        if(encodeProgressive(progressive))return progressive;
+    }
     return {state:contract.state,missing:discovered.missing,schemaFingerprints:discovered.schemaFingerprints};
 }
 
 function encodeDiagnostic(report){
+    if(report?.state==='PROGRESSIVE_REVIEW_REQUIRED')return encodeProgressive(report);
     if(!report||!STATES.has(report.state)||!Array.isArray(report.missing)||
        !report.schemaFingerprints||typeof report.schemaFingerprints!=='object')return null;
     const missing=new Set(report.missing);
@@ -32,6 +38,7 @@ function encodeDiagnostic(report){
 }
 
 function decodeDiagnostic(value){
+    if(typeof value==='string'&&value.startsWith('P~'))return decodeProgressive(value);
     if(typeof value!=='string'||value.length>400)return null;
     const [state,rawMask,...fingerprints]=value.split('~');
     if(!/^(0|[1-9][0-9]?)$/.test(rawMask||'')||Number(rawMask)>all)return null;

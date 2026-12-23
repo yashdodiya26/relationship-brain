@@ -49,3 +49,31 @@ test('diagnostic result signed with exact workspace session expiry and cannot be
  assert.equal(read(proof,owner,session,now+120001),null);
  assert.equal(createResult(owner,session,'error','IN',null,sign,now,report),null);
 });
+
+test('progressive wrappers are recognized without invoking or exposing private provider values',()=>{
+ const {WRAPPERS}=require('../src/zoho/mcpProgressiveReview');
+ const tools=WRAPPERS.slice(0,5).map(name=>({name,description:'PRIVATE_SECRET',inputSchema:{type:'object',properties:{
+   productName:{type:'string',description:'PRIVATE_MAILBOX',default:'PRIVATE_TOKEN',enum:['PRIVATE_VALUE']},
+   toolName:{type:'string'},'private-secret@example.com':{type:'string'}
+ },required:['productName']}}));
+ const report=diagnoseImport('IN',tools);
+ assert.equal(report.state,'PROGRESSIVE_REVIEW_REQUIRED');
+ assert.equal(report.wrappers.length,5);
+ assert.deepEqual(report.wrappers[0].slice(2),[[['productName','string',1],['toolName','string',0]],1]);
+ const encoded=encodeDiagnostic(report);
+ assert.equal(typeof encoded,'string');
+ assert.doesNotMatch(JSON.stringify(report),/PRIVATE|example.com/);
+ assert.deepEqual(decodeDiagnostic(encoded),report);
+ const now=Date.now(),proof=createResult(owner,session,'verified','IN',5,sign,now,report);
+ assert.ok(proof.length<3200);
+ assert.deepEqual(readResult(owner,session,proof,sign,eq,now).diagnostic,report);
+ assert.equal(readResult(owner,'other',proof,sign,eq,now),null);
+ assert.equal(readResult(owner,session,proof+'a',sign,eq,now),null);
+ const invalid={...report,wrappers:[[WRAPPERS[0],'a'.repeat(64),[['PRIVATE_FIELD','string',1]],0]]};
+ assert.equal(encodeDiagnostic(invalid),null);
+});
+test('progressive metadata still needs exact read-tool schemas: singular alias recognized without invented fields',()=>{
+ const report=diagnoseImport('US',[{name:'ZohoMCP_executeTool'}, {name:'PRIVATE_TOOL'}]);
+ assert.deepEqual(report,{state:'PROGRESSIVE_REVIEW_REQUIRED',wrappers:[['ZohoMCP_executeTool','',[],0]]});
+ assert.equal(decodeDiagnostic('P~'+Buffer.from(JSON.stringify([['PRIVATE_TOOL','',[],0]])).toString('base64url')),null);
+});

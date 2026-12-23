@@ -26,6 +26,13 @@ const REGION_LABELS=Object.freeze({IN:'India',US:'United States'});
 function renderZohoImportDiagnostic(report){
     const safe=decodeDiagnostic(encodeDiagnostic(report));
     if(!safe)return '';
+    if(safe.state==='PROGRESSIVE_REVIEW_REQUIRED'){
+        const entries=safe.wrappers.map(([name,hash,fields,hidden])=>{
+            const structure=fields.length?fields.map(([key,type,required])=>esc(key)+' ('+esc(type)+(required?', required':', optional')+')').join(', '):'No recognized top-level fields';
+            return `<li><strong>${esc(name)}</strong><br>${structure}${hidden?`; ${hidden} other field(s) withheld.`:''}<br>${hash?`<code style="overflow-wrap:anywhere">Schema SHA-256: ${esc(hash)}</code>`:'Schema unavailable'}</li>`;
+        }).join('');
+        return `<div class="notice warning" role="status"><strong>Zoho email import: not enabled</strong><p>Progressive Zoho MCP wrapper tools detected. The connector must discover the Mail product and review the specific read-only tool contracts before any email import is safe.</p><details open><summary>Progressive wrapper schema review</summary><ul>${entries}</ul></details><p>Only tool metadata was checked. No mailbox calls were made.</p></div>`;
+    }
     const explanation={
         INVALID_DISCOVERY:'The provider metadata could not be validated.',
         MISSING_READ_TOOLS:'The required read tool names were not all found. The provider contract still needs review.',
