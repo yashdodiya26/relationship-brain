@@ -33,11 +33,22 @@ function renderZohoImportDiagnostic(report){
             schema_unverified:'<p>Product listing requires schema review before the first metadata call.</p>',
             unavailable:'<p>Product metadata listing was unavailable. No mailbox calls were attempted.</p>'
         }[safe.productReview.state]:'';
+        const mail=safe.productReview?.mailReview;
+        const stage=mail?{
+            features_unverified:'Feature wrapper arguments still need review.',
+            tools_unverified:'Tool-list wrapper arguments still need review.',
+            tools_incomplete:'Not all required read tools were returned by the reviewed metadata request.',
+            schemas_unverified:'Specific read schemas still need verification.',
+            schemas_discovered:'All five documented read tool schemas discovered. Response contracts and import are not yet verified.',
+            metadata_error:'A metadata-only request was unavailable; no mailbox operation was attempted.'
+        }[mail.stage]:'';
+        const listing=mail?`<p>${esc(stage)}${mail.tools.length?' Read names found: '+mail.tools.map(esc).join(', ')+'.':''}</p>`:'';
+        const rows=mail?.schemas?.length?`<details open><summary>Mail read-tool schema review</summary><ul>${mail.schemas.map(([name,hash,fields,hidden])=>`<li><strong>${esc(name)}</strong><br>${fields.map(([key,type,required])=>esc(key)+' ('+esc(type)+(required?', required':', optional')+')').join(', ')||'No recognized top-level fields'}${hidden?'; '+hidden+' other field(s) withheld.':''}<br><code style="overflow-wrap:anywhere">Schema SHA-256: ${esc(hash)}</code></li>`).join('')}</ul></details>`:'';
         const entries=safe.wrappers.map(([name,hash,fields,hidden])=>{
             const structure=fields.length?fields.map(([key,type,required])=>esc(key)+' ('+esc(type)+(required?', required':', optional')+')').join(', '):'No recognized top-level fields';
             return `<li><strong>${esc(name)}</strong><br>${structure}${hidden?`; ${hidden} other field(s) withheld.`:''}<br>${hash?`<code style="overflow-wrap:anywhere">Schema SHA-256: ${esc(hash)}</code>`:'Schema unavailable'}</li>`;
         }).join('');
-        return `<div class="notice warning" role="status"><strong>Zoho email import: not enabled</strong><p>Progressive Zoho MCP wrapper tools detected. The connector must discover the Mail product and review the specific read-only tool contracts before any email import is safe.</p>${product}<details open><summary>Progressive wrapper schema review</summary><ul>${entries}</ul></details><p>Only tool metadata was checked. No mailbox calls were made.</p></div>`;
+        return `<div class="notice warning" role="status"><strong>Zoho email import: not enabled</strong><p>Progressive Zoho MCP wrapper tools detected. The connector must discover the Mail product and review the specific read-only tool contracts before any email import is safe.</p>${product}${listing}${rows}<details open><summary>Progressive wrapper schema review</summary><ul>${entries}</ul></details><p>Only tool metadata was checked. No mailbox calls were made.</p></div>`;
     }
     const explanation={
         INVALID_DISCOVERY:'The provider metadata could not be validated.',
