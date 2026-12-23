@@ -145,3 +145,43 @@ test('grant store encrypts tenant/region-bound secret, requires current admin sc
         await assert.rejects(store.save(workspace,'IN','mock.refresh',nonce));assert.deepEqual(await store.list(workspace),[]);
     }finally{if(old===undefined)delete process.env.TOKEN_ENC_KEY;else process.env.TOKEN_ENC_KEY=old;}
 });
+
+test('review saved authorization refreshes only the scoped grant and returns signed metadata-only result',async()=>{
+    let refreshed=null,options=null;
+    const s=setup({
+        grantOverrides:{refresh:async(...args)=>{refreshed=args;return 'mock.saved_access'}},
+        protocolOverrides:{discoverTools:async(dc,access,opts)=>{assert.equal(dc,'IN');assert.equal(access,'mock.saved_access');options=opts;return [{name:'ZohoMCP_listTools',inputSchema:{type:'object',properties:{productName:{type:'string'}}}}]}}
+    });
+    const res=makeResponse();
+    await s.handlers['POST /connect/zoho-mcp/review'](s.req({body:{dc:'IN'}}),res);
+    assert.equal(res.code,303);assert.equal(res.url,'/connect?zoho_mcp=result');
+    assert.deepEqual(refreshed.slice(0,2),[workspace,'IN']);assert.equal(refreshed[2].env,env);
+    assert.equal(options.includeSchemas,true);
+    const report=s.read(res);
+    assert.equal(report.status,'reviewed');assert.equal(report.toolCount,1);
+    assert.equal(report.diagnostic.state,'PROGRESSIVE_REVIEW_REQUIRED');
+    assert.doesNotMatch(JSON.stringify(res),/mock\.saved_access/);
+    assert.deepEqual(s.calls,[]);
+});
+test('review rejects disabled, cross-workspace, employee, bad origin, missing session and invalid region before grant refresh',async()=>{
+    const gate=setup({config:{PUBLIC_BASE_URL:origin}});
+    const res=makeResponse();await gate.handlers['POST /connect/zoho-mcp/review'](gate.req({body:{dc:'IN'}}),res);assert.equal(res.code,404);
+    let count=0;const s=setup({grantOverrides:{refresh:async()=>{count++;return 'mock.token';}}});
+    for(const [over,expected] of [
+        [{workspace:other},403],[{workspace:{...workspace,role:'employee'}},403],[{get:()=> 'https://other.test'},403],
+        [{cookies:{}},403],[{body:{dc:'EU'}},400],[{body:{dc:['IN']}},400]
+    ]){
+        const result=makeResponse();await s.handlers['POST /connect/zoho-mcp/review'](s.req({body:{dc:'IN'},...over}),result);assert.equal(result.code,expected);
+    }
+    assert.equal(count,0);assert.deepEqual(s.calls,[]);
+});
+test('review errors are opaque and do not claim grant saved or successful disclosure',async()=>{
+    for(const s of [
+        setup({grantOverrides:{refresh:async()=>{throw Error('PRIVATE_TOKEN')}}}),
+        setup({grantOverrides:{refresh:async()=> 'mock.token'},protocolOverrides:{discoverTools:async()=>{throw Error('PRIVATE_MAIL')}}})
+    ]){
+        const result=makeResponse();await s.handlers['POST /connect/zoho-mcp/review'](s.req({body:{dc:'IN'}}),result);
+        assert.equal(s.read(result).status,'review_error');
+        assert.doesNotMatch(JSON.stringify(result),/PRIVATE|mock\.token/);
+    }
+});

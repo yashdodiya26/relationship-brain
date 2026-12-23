@@ -120,3 +120,14 @@ test('progressive wrapper report shows only reviewed structural metadata without
  assert.match(res.html,/No mailbox calls were made/);
  assert.doesNotMatch(res.html,/PRIVATE_X|private@company.test/);
 });
+
+test('saved region offers scoped review POST and result never implies email import',async()=>{
+ const saved=await render({persistenceRegions:['IN','US'],grants:[{region:'IN',status:'authorized',refresh_token:'PRIVATE'}]});
+ assert.match(saved.html,/action="\/connect\/zoho-mcp\/review"><button[^>]+value="IN">Review saved Zoho authorization/);
+ assert.doesNotMatch(saved.html,/action="\/connect\/zoho-mcp\/review"><button[^>]+value="US"|PRIVATE/);
+ const report=await render({result:{status:'reviewed',dc:'IN',toolCount:5}});
+ assert.match(report.html,/Saved Zoho authorization reviewed · India/);
+ assert.match(report.html,/No mailbox content was imported/);
+ const error=await render({result:{status:'review_error',dc:'IN'}});
+ assert.match(error.html,/Saved access could not be reviewed/);
+});

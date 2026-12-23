@@ -55,7 +55,10 @@ function renderZohoMcpResult(result){
     if(result.status==='saved'&&region){
         return `<div class="notice success" role="status"><strong>Ongoing authorization saved · ${region}</strong><p>Token refresh verified. Mailbox identity, email import and automatic sync are not enabled yet.</p></div>${renderZohoImportDiagnostic(result.diagnostic)}`;
     }
-    const messages={unavailable:'Ongoing authorization could not be verified or saved. No new authorization was stored.',denied:'Consent was not approved.',state:'The secure consent session expired or could not be verified.',error:'Zoho Mail MCP verification could not be completed.'};
+    if(result.status==='reviewed'&&region){
+        return `<div class="notice success" role="status"><strong>Saved Zoho authorization reviewed · ${region}</strong><p>Token refresh and metadata discovery completed. No mailbox content was imported.</p></div>${renderZohoImportDiagnostic(result.diagnostic)}`;
+    }
+    const messages={review_error:'Saved access could not be reviewed. Retry or remove stored access and reconnect if necessary.',unavailable:'Ongoing authorization could not be verified or saved. No new authorization was stored.',denied:'Consent was not approved.',state:'The secure consent session expired or could not be verified.',error:'Zoho Mail MCP verification could not be completed.'};
     const message=Object.hasOwn(messages,result.status)?messages[result.status]:null;
     return message?`<div class="notice warning" role="status"><strong>Zoho Mail MCP${region?' · '+region:''}</strong><p>${message} Start again when ready.</p></div>`:'';
 }
@@ -89,7 +92,7 @@ function createConnectRouter() {
         }
         const authorized=new Set(grants.filter(g=>g.status==='authorized'&&persistenceRegions.includes(g.region)).map(g=>g.region));
         const persistentActions=persistenceRegions.map(dc=>authorized.has(dc)?
-            `<article class="mcp-grant"><div><strong>${REGION_LABELS[dc]}</strong><span>Ongoing authorization saved · Email sync not enabled</span></div><form method="post" action="/connect/zoho-mcp/disconnect"><button class="button small" type="submit" name="dc" value="${dc}">Remove stored access</button></form></article>`:
+            `<article class="mcp-grant"><div><strong>${REGION_LABELS[dc]}</strong><span>Ongoing authorization saved · Email sync not enabled</span></div><form method="post" action="/connect/zoho-mcp/review"><button class="button small" type="submit" name="dc" value="${dc}">Review saved Zoho authorization</button></form><form method="post" action="/connect/zoho-mcp/disconnect"><button class="button small" type="submit" name="dc" value="${dc}">Remove stored access</button></form></article>`:
             `<form class="mcp-grant-form" method="post" action="/connect/zoho-mcp/persist"><label><input type="checkbox" name="consent" value="yes" required> Allow Relationship Brain to securely retain ongoing Zoho authorization. This does not enable mailbox import yet.</label><button class="button primary" type="submit" name="dc" value="${dc}">Authorize ongoing access · ${REGION_LABELS[dc]}</button></form>`).join('');
         const persistencePanel=!persistenceRegions.length?'':`<div class="mcp-persistence"><h3>Ongoing authorization</h3><p class="mcp-copy">Zoho may grant broader access than reading email. The saved authorization only supports future approved integrations; no mailbox operation is enabled by this step. Removing it here stops local access; revoke access in Zoho as well.</p>${grantsAvailable?persistentActions:'<div class="notice warning" role="alert">Saved authorization status could not be loaded. Try refreshing the page.</div>'}</div>`;
         let rows;

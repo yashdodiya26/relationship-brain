@@ -10,7 +10,7 @@ const RESULT_TTL_MS=2*60*1000;
 const PRODUCTION_ORIGIN='https://relationship-brain-seven.vercel.app';
 const ACCOUNTS=Object.freeze({IN:'https://accounts.zoho.in',US:'https://accounts.zoho.com'});
 const MCP_HOSTS=Object.freeze({IN:'https://mcp.zoho.in',US:'https://mcp.zoho.com'});
-const STATUS=new Set(['verified','saved','unavailable','denied','error','state']);
+const STATUS=new Set(['verified','saved','reviewed','review_error','unavailable','denied','error','state']);
 const ROLE=new Set(['owner','admin']);
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE43=/^[A-Za-z0-9_-]{43}$/;
@@ -72,12 +72,12 @@ function setStateCookie(res,value,ttl){res.append('Set-Cookie',cookie(STATE_COOK
 function setResultCookie(res,value,ttl){res.append('Set-Cookie',cookie(RESULT_COOKIE,value,'/connect',ttl));}
 function resultFields(status,dc,toolCount,exp,nonce,diagnostic=null){
     if(!STATUS.has(status)||!(dc===null||Object.hasOwn(ACCOUNTS,dc)))return null;
-    if(['verified','saved'].includes(status)&&(!dc||!Number.isSafeInteger(toolCount)||toolCount<0||toolCount>1000))return null;
-    if(!['verified','saved'].includes(status)&&toolCount!==null)return null;
+    if(['verified','saved','reviewed'].includes(status)&&(!dc||!Number.isSafeInteger(toolCount)||toolCount<0||toolCount>1000))return null;
+    if(!['verified','saved','reviewed'].includes(status)&&toolCount!==null)return null;
     const fields=[status,dc||'-',toolCount===null?'-':String(toolCount),exp,nonce];
     if(diagnostic!==null){
         const encoded=encodeDiagnostic(diagnostic);
-        if(!['verified','saved'].includes(status)||!encoded)return null;
+        if(!['verified','saved','reviewed'].includes(status)||!encoded)return null;
         fields.push(encoded);
     }
     return fields;
@@ -175,6 +175,36 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
     };}
     app.post('/connect/zoho-mcp',start('discover'));
     app.post('/connect/zoho-mcp/persist',start('persist'));
+    // Existing, explicitly saved authorization can be refreshed for a new
+    // metadata-only diagnostic without forcing another provider consent.
+    // The current workspace, admin role, same origin and session must all
+    // match; the grant store then rechecks tenant/region scope under its lock.
+    app.post('/connect/zoho-mcp/review',async(req,res)=>{
+        safeHeaders(res);
+        const available=availableZohoMcpPersistenceRegions(env);
+        if(!available.length)return res.sendStatus(404);
+        if(!scoped(pool,req)||req.get('origin')!==PRODUCTION_ORIGIN)return res.sendStatus(403);
+        const session=binding(parseCookies(req));
+        if(!session)return res.sendStatus(403);
+        const dc=req.body?.dc;
+        if(typeof dc!=='string'||!available.includes(dc))return res.sendStatus(400);
+        setResultCookie(res,'',0);
+        const finish=(status,toolCount=null,diagnostic=null)=>{
+            const value=createResult(req.workspace,session,status,dc,toolCount,sign,Date.now(),diagnostic);
+            if(value)setResultCookie(res,value,RESULT_TTL_MS);
+            return res.redirect(303,'/connect?zoho_mcp=result');
+        };
+        try{
+            const accessToken=await grants.refresh(req.workspace,dc,{fetchImpl,env});
+            if(typeof accessToken!=='string'||!accessToken)return finish('review_error');
+            const tools=await protocol.discoverTools(dc,accessToken,{fetchImpl,includeSchemas:true});
+            if(!Array.isArray(tools)||tools.length>1000)return finish('review_error');
+            return finish('reviewed',tools.length,diagnoseImport(dc,tools));
+        }catch(_){
+            // No provider error, token or mailbox content leaves the server.
+            return finish('review_error');
+        }
+    });
     app.post('/connect/zoho-mcp/disconnect',async(req,res)=>{
         safeHeaders(res);
         const available=availableZohoMcpPersistenceRegions(env);
