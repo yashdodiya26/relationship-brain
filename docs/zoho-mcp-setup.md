@@ -1,0 +1,7 @@
+# Zoho Mail MCP authorization preview
+
+The production integration page offers separate India and US Zoho Mail authorization options. Both use the official Zoho MCP authorization servers, discovered through their protected-resource and OAuth metadata. Relationship Brain's public OAuth client was dynamically registered in both regions, with PKCE S256 and the exact production redirect `https://relationship-brain-seven.vercel.app/oauth2callback/zoho-mcp`. No customer client ID, client secret, API key, or mailbox password is required by Relationship Brain.
+
+Only signed-in workspace administrators can initiate an authorization test or complete its callback. The OAuth request asks for `ZohoMCP.tool.execute`, which can authorize capabilities beyond mail reading; the test does not execute any MCP tool. It only initializes the official MCP server and lists tool definitions. It discards the access and refresh tokens and does not store or import messages, so it is not yet an ongoing mailbox connection. A successful test does not establish that any particular mailbox tool may be safely used or that the provider grants read-only scopes.
+
+Test on the production hostname: sign in as an administrator, open Integration settings, choose your Zoho account region, review the provider's consent screen, and return to the integration page. No real account consent is performed automatically. After the provider tool surface has been verified, persistent access and mail import require separate least-privilege, encrypted tenant-scoped storage and sync implementation.

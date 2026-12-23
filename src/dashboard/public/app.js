@@ -394,8 +394,10 @@ async function initWorkspace(){
     document.getElementById('role-caption').textContent=canManageConnections()?'Administration':'Workspace access';
     if(canManageConnections()){
       document.getElementById('admin-nav-group').classList.remove('hidden');
+      document.getElementById('overview-zoho-mcp')?.classList.remove('hidden');
     }else{
       document.getElementById('gmail-sync-button').classList.add('hidden');
+      document.getElementById('overview-zoho-mcp')?.classList.add('hidden');
     }
     if(canManageTeam()){
       document.getElementById('overview-access').classList.remove('hidden');
@@ -407,6 +409,7 @@ async function initWorkspace(){
     document.getElementById('workspace-role').textContent='Session unavailable';
     document.getElementById('role-caption').textContent='Refresh or sign in again';
     document.getElementById('gmail-sync-button').classList.add('hidden');
+      document.getElementById('overview-zoho-mcp')?.classList.add('hidden');
   }
 }
 const accessElement=id=>document.getElementById(id);

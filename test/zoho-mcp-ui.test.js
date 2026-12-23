@@ -1,0 +1,71 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const vm=require('node:vm');
+const fs=require('node:fs');
+const path=require('node:path');
+const source=p=>fs.readFileSync(path.resolve(__dirname,'..',p),'utf8');
+
+async function render({regions=['IN','US'],result=null,query={},rows=[]}={}){
+ const handlers={};
+ const mocks={
+   express:{Router:()=>({get:(p,h)=>handlers[p]=h,post:()=>{}})},
+   crypto:{},googleapis:{},'../db/pool':{query:async()=>({rows})},'../security/crypto':{},'../security/auth':{},'../gmail/accounts':{},
+   './zoho-mcp':{availableZohoMcpRegions:()=>regions,consumeZohoMcpResult:async()=>result}
+ };
+ const context={module:{exports:{}},require:name=>mocks[name],process:{env:{}},URL,console};
+ vm.runInNewContext(source('src/routes/connect.js'),context);
+ context.module.exports.createConnectRouter();
+ const res={headers:{},statusCode:null,html:'',setHeader(k,v){this.headers[k]=v},status(c){this.statusCode=c;return this},type(){return this},send(v){this.html=v;return this}};
+ await handlers['/connect']({query,workspace:{role:'owner',name:'Example'}},res);
+ return res;
+}
+test('settings presents both regional consent actions without claiming active sync',async()=>{
+ const res=await render();
+ assert.equal(res.statusCode,200);
+ assert.equal(res.headers['Cache-Control'],'private, no-store');
+ assert.match(res.html,/method="post" action="\/connect\/zoho-mcp"/);
+ assert.match(res.html,/name="dc" value="IN">Connect Zoho Mail · India/);
+ assert.match(res.html,/name="dc" value="US">Connect Zoho Mail · United States/);
+ assert.match(res.html,/does not call mailbox tools, read or modify email, save a persistent connection/);
+ assert.match(res.html,/Gmail mailbox status/);
+ assert.doesNotMatch(res.html,/Zoho Mail MCP consent verified/);
+});
+test('settings suppresses unconfigured regions and escapes only fixed region labels',async()=>{
+ const res=await render({regions:['US','<script>evil</script>']});
+ assert.match(res.html,/name="dc" value="US"/);
+ assert.doesNotMatch(res.html,/name="dc" value="IN"|<script>evil/);
+ const disabled=await render({regions:[]});
+ assert.match(disabled.html,/Verification not available yet/);
+ assert.doesNotMatch(disabled.html,/action="\/connect\/zoho-mcp"/);
+});
+test('a signed consumed result displays only safe discovery count; query alone cannot claim verification',async()=>{
+ const fake=await render({query:{zoho_mcp:'result',status:'verified',toolCount:'99'}});
+ assert.doesNotMatch(fake.html,/Zoho Mail MCP consent verified|Discovered 99/);
+ const verified=await render({result:{status:'verified',dc:'IN',toolCount:3,tools:['PRIVATE_TOOL_NAME']}});
+ assert.match(verified.html,/Zoho Mail MCP consent verified · India/);
+ assert.match(verified.html,/Discovered 3 available MCP tools/);
+ assert.match(verified.html,/No mailbox content was imported and no persistent connection was saved/);
+ assert.doesNotMatch(verified.html,/PRIVATE_TOOL_NAME/);
+ const denied=await render({result:{status:'denied',dc:'US',toolCount:0}});
+ assert.match(denied.html,/Consent was not approved/);
+ assert.doesNotMatch(denied.html,/Zoho Mail MCP consent verified/);
+ const failed=await render({result:{status:'state',dc:null}});
+ assert.match(failed.html,/secure consent session expired/);
+});
+test('overview MCP shortcut is hidden until workspace management permission is verified',()=>{
+ const html=source('src/dashboard/public/index.html'),js=source('src/dashboard/public/app.js');
+ assert.match(html,/id="overview-zoho-mcp" class="action-button hidden" href="\/connect#zoho-mail-mcp"/);
+ assert.match(js,/if\(canManageConnections\(\)\)\{[\s\S]+?overview-zoho-mcp'\)\?\.classList.remove\('hidden'\)/);
+});
+
+test('production canonical public-client gate exposes both regional buttons by default',async()=>{
+ const {availableZohoMcpRegions}=require('../src/routes/zoho-mcp');
+ const production={PUBLIC_BASE_URL:'https://relationship-brain-seven.vercel.app'};
+ const res=await render({regions:availableZohoMcpRegions(production)});
+ assert.match(res.html,/name="dc" value="IN"/);
+ assert.match(res.html,/name="dc" value="US"/);
+ const disabled=await render({regions:availableZohoMcpRegions({...production,ZOHO_MCP_ENABLED:'false'})});
+ assert.doesNotMatch(disabled.html,/action="\/connect\/zoho-mcp"/);
+ assert.deepEqual(availableZohoMcpRegions({PUBLIC_BASE_URL:'https://other.example'}),[]);
+});
