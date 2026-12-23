@@ -14,8 +14,9 @@ a{color:var(--accent);text-decoration:none}button,select{font:inherit;color:var(
 <a href="/">← Workspace</a>
 <p class="muted" style="margin-top:18px">Customer 360 / Relationship history</p>
 <h1 id="name">Loading customer…</h1><p class="muted" id="identity"></p><div class="chips" id="tags"></div>
+<a id="memory-link" class="source" hidden>Search this customer’s memory →</a>
 </header>
-<p id="notice" class="status" role="status" aria-live="polite">Loading workspace records…</p>
+<p id="notice" class="status" role="status" aria-live="polite">Loading workspace records…</p><button type="button" id="retry" hidden>Retry customer history</button>
 <div id="profile" hidden>
 <section class="metrics" aria-label="Customer metrics">
 <div class="metric"><p class="muted">Communications</p><strong id="message-count">—</strong></div>
