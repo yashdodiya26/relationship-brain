@@ -75,7 +75,8 @@ test('ongoing authorization is separately gated, consented, and never claims mai
  const disabled=await render();
  assert.doesNotMatch(disabled.html,/action="\/connect\/zoho-mcp\/persist"/);
  const res=await render({persistenceRegions:['IN','US','evil'],grants:[{region:'IN',status:'authorized',refresh_token:'PRIVATE'}]});
- assert.match(res.html,/Ongoing authorization saved · Email sync not enabled/);
+ assert.match(res.html,/Ongoing authorization saved · Manual import available/);
+ assert.match(res.html,/action="\/connect\/zoho-mcp\/import"/);
  assert.match(res.html,/action="\/connect\/zoho-mcp\/disconnect"/);
  assert.match(res.html,/name="dc" value="IN">Remove stored access/);
  assert.match(res.html,/name="consent" value="yes" required/);

@@ -401,3 +401,11 @@ test('actual Zoho progressive service names and read groups permit only exact pr
  assert.equal(planMetadataArgs(tools,'ZohoMCP_getSchema','ZohoMail',['ZohoMail_send_mail']),null);
  assert.equal(planMetadataArgs(tools,'ZohoMCP_listTools','ZohoMail',[],{groups:['Message Actions']}),null);
 });
+
+test('initial read import rejects unauthorized workspace, origin, region and missing session before refreshing',async()=>{
+ const s=setup({grantOverrides:{refresh:async()=>{throw Error('must not refresh');}}});
+ for(const [over,status] of [[{workspace:other},403],[{get:()=> 'https://other.test'},403],[{cookies:{}},403],[{body:{dc:'US'}},400]]){
+  const res=makeResponse();await s.handlers['POST /connect/zoho-mcp/import'](s.req({body:{dc:'IN'},...over}),res);
+  assert.equal(res.code,status);
+ }
+});

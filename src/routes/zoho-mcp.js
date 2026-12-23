@@ -10,7 +10,7 @@ const RESULT_TTL_MS=2*60*1000;
 const PRODUCTION_ORIGIN='https://relationship-brain-seven.vercel.app';
 const ACCOUNTS=Object.freeze({IN:'https://accounts.zoho.in',US:'https://accounts.zoho.com'});
 const MCP_HOSTS=Object.freeze({IN:'https://mcp.zoho.in',US:'https://mcp.zoho.com'});
-const STATUS=new Set(['verified','saved','reviewed','review_error','unavailable','denied','error','state']);
+const STATUS=new Set(['verified','saved','reviewed','review_error','imported','import_error','unavailable','denied','error','state']);
 const ROLE=new Set(['owner','admin']);
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE43=/^[A-Za-z0-9_-]{43}$/;
@@ -72,8 +72,8 @@ function setStateCookie(res,value,ttl){res.append('Set-Cookie',cookie(STATE_COOK
 function setResultCookie(res,value,ttl){res.append('Set-Cookie',cookie(RESULT_COOKIE,value,'/connect',ttl));}
 function resultFields(status,dc,toolCount,exp,nonce,diagnostic=null){
     if(!STATUS.has(status)||!(dc===null||Object.hasOwn(ACCOUNTS,dc)))return null;
-    if(['verified','saved','reviewed'].includes(status)&&(!dc||!Number.isSafeInteger(toolCount)||toolCount<0||toolCount>1000))return null;
-    if(!['verified','saved','reviewed'].includes(status)&&toolCount!==null)return null;
+    if(['verified','saved','reviewed','imported'].includes(status)&&(!dc||!Number.isSafeInteger(toolCount)||toolCount<0||toolCount>1000))return null;
+    if(!['verified','saved','reviewed','imported'].includes(status)&&toolCount!==null)return null;
     const fields=[status,dc||'-',toolCount===null?'-':String(toolCount),exp,nonce];
     if(diagnostic!==null){
         const encoded=encodeDiagnostic(diagnostic);
@@ -210,6 +210,34 @@ function mountZohoMcp(app,pool,{env=process.env,auth=require('../security/auth')
         }catch(_){
             // No provider error, token or mailbox content leaves the server.
             return finish('review_error');
+        }
+    });
+    // Separate explicit admin action: capped initial Inbox import, no mail
+    // mutation, no background sync. Exact live schema fingerprints are
+    // revalidated in the same MCP session before any read.
+    app.post('/connect/zoho-mcp/import',async(req,res)=>{
+        safeHeaders(res);
+        if(!availableZohoMcpPersistenceRegions(env).includes('IN'))return res.sendStatus(404);
+        if(!scoped(pool,req)||req.get('origin')!==PRODUCTION_ORIGIN)return res.sendStatus(403);
+        const session=binding(parseCookies(req));
+        if(!session)return res.sendStatus(403);
+        if(req.body?.dc!=='IN')return res.sendStatus(400);
+        setResultCookie(res,'',0);
+        const finish=(status,count=null)=>{
+            const value=createResult(req.workspace,session,status,'IN',count,sign);
+            if(value)setResultCookie(res,value,RESULT_TTL_MS);
+            return res.redirect(303,'/connect?zoho_mcp=result');
+        };
+        try{
+            const accessToken=await grants.refresh(req.workspace,'IN',{fetchImpl,env});
+            const result=await protocol.readZohoInbox('IN',accessToken,{fetchImpl});
+            if(!Array.isArray(result?.readResult?.messages)||result.readResult.messages.length>5)return finish('import_error');
+            if(!(await grants.list(req.workspace)).some(g=>g.region==='IN'&&g.status==='authorized'))return finish('import_error');
+            const count=await require('../zoho/mcpRead').storeInbox(pool,req.workspace,'IN',result.readResult.messages);
+            return finish('imported',count);
+        }catch(err){
+            console.info('Zoho read-only import stage',JSON.stringify({stage:typeof err.stage==='string'?err.stage:'storage_or_provider'}));
+            return finish('import_error');
         }
     });
     app.post('/connect/zoho-mcp/disconnect',async(req,res)=>{

@@ -189,12 +189,12 @@ async function rpcReply(response,id){
     }finally{await reader.cancel();}
 }
 
-async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,reviewProducts=false}={}){
+async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,reviewProducts=false,readInbox=false}={}){
     const cfg=regionConfig(region);
     if(!accessToken(token))throw new ZohoMcpError('ZOHO_MCP_TOKEN');
-    const deadline=Date.now()+DISCOVERY_DEADLINE;
+    const deadline=Date.now()+(readInbox?45000:DISCOVERY_DEADLINE);
     let sessionId=null,protocolVersion=null;
-    let confirmedService=null,reviewedTools=null;
+    let confirmedService=null,reviewedTools=null,approvedRead=null;
     async function request(method,id,params={}){
         // No application or provider input can choose a method here. Only the
         // initialization handshake and read-only metadata listing are allowed.
@@ -209,7 +209,8 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
             planned=planMetadataArgs(reviewedTools,params.name,confirmedService,typeof toolNames==='string'?[toolNames]:toolNames??[],{page:args?.page,pageSize:args?.page_size,groups:args?.groups,singular});
         }
         const metadataCall=planned!==null&&JSON.stringify(planned)===JSON.stringify(params.arguments);
-        if(!['initialize','notifications/initialized','tools/list'].includes(method)&&!listProducts&&!metadataCall)throw new ZohoMcpError();
+        const readCall=readInbox&&method==='tools/call'&&approvedRead!==null&&JSON.stringify(params)===JSON.stringify(approvedRead);
+        if(!['initialize','notifications/initialized','tools/list'].includes(method)&&!listProducts&&!metadataCall&&!readCall)throw new ZohoMcpError();
         const remaining=Math.min(REQUEST_TIMEOUT,deadline-Date.now());
         if(remaining<1)throw new ZohoMcpError('ZOHO_MCP_TIMEOUT');
         const headers={Authorization:'Bearer '+token,Accept:'application/json, text/event-stream','Content-Type':'application/json'};
@@ -280,7 +281,19 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
                         if(productReview.state==='mail_found'){
                             confirmedService=productReview.serviceName;reviewedTools=tools;
                             let metadataId=1001;
-                            productReview.mailReview=await reviewMailMetadata(tools,confirmedService,(name,args)=>request('tools/call',metadataId++,{name,arguments:args}));
+                            const capture=Object.create(null);
+                            productReview.mailReview=await reviewMailMetadata(tools,confirmedService,(name,args)=>request('tools/call',metadataId++,{name,arguments:args}),capture);
+                            if(readInbox&&productReview.mailReview.stage==='schemas_discovered'){
+                                const read=require('./mcpRead');
+                                const wrapper=tools.find(t=>t.name==='ZohoMCP_executeTool')?.inputSchema;
+                                try{
+                                    const result=await read.readInbox({schemas:capture,wrapper,invoke:async(wire,args)=>{
+                                        approvedRead={name:'ZohoMCP_executeTool',arguments:{body:{service_name:'ZohoMail',tool_name:wire,arguments:args}}};
+                                        try{return await request('tools/call',metadataId++,approvedRead);}finally{approvedRead=null;}
+                                    }});
+                                    return {tools,productReview,readResult:result};
+                                }catch(err){console.info('Zoho read-only import stage',JSON.stringify({stage:typeof err.stage==='string'?err.stage:'unknown'}));}
+                            }
                         }
                     }catch(_){productReview={state:'unavailable',serviceName:null};}
                 }
@@ -300,5 +313,9 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
 function discoverProgressiveProducts(region,token,{fetchImpl=fetch}={}){
     return discoverTools(region,token,{fetchImpl,includeSchemas:true,reviewProducts:true});
 }
-module.exports={discoverProgressiveProducts,regions,CLIENT_ID,REDIRECT_URI,SCOPE,ZohoMcpError,createAuthorizationUrl,exchangeCode,refreshAccessToken,discoverTools};
+function readZohoInbox(region,token,{fetchImpl=fetch}={}){
+    if(region!=='IN')throw new ZohoMcpError('ZOHO_MCP_REGION');
+    return discoverTools(region,token,{fetchImpl,includeSchemas:true,reviewProducts:true,readInbox:true});
+}
+module.exports={readZohoInbox,discoverProgressiveProducts,regions,CLIENT_ID,REDIRECT_URI,SCOPE,ZohoMcpError,createAuthorizationUrl,exchangeCode,refreshAccessToken,discoverTools};
 

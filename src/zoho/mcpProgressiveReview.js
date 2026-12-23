@@ -221,7 +221,7 @@ function observedGroups(result){
     }
     return MAIL_GROUPS.filter(g=>found.has(g));
 }
-function readMailSchemas(result,expected){
+function readMailSchemas(result,expected,capture){
     const objects=metadataObjects(result);
     if(!objects)return null;
     const byName=new Map();
@@ -235,6 +235,7 @@ function readMailSchemas(result,expected){
         if(!row[1])return true;
         if(byName.has(canonical)&&JSON.stringify(byName.get(canonical))!==JSON.stringify(row))return false;
         byName.set(canonical,row);
+        if(capture)capture[canonical]=schema;
         return true;
     }
     for(const item of objects){
@@ -248,7 +249,7 @@ function readMailSchemas(result,expected){
     }
     return REQUIRED_TOOLS.filter(name=>byName.has(name)).map(name=>byName.get(name));
 }
-async function reviewMailMetadata(tools,serviceName,call){
+async function reviewMailMetadata(tools,serviceName,call,capture){
     let review={stage:'features_unverified',tools:[],schemas:[]};
     const features=planMetadataArgs(tools,'ZohoMCP_getFeatures',serviceName);
     if(!features)return review;
@@ -295,7 +296,7 @@ async function reviewMailMetadata(tools,serviceName,call){
         review.stage='schemas_unverified';
         if(args){
             try{
-                const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),requested);
+                const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),requested,capture);
                 if(rows)review.schemas=rows;
             }catch(_){}
         }
@@ -308,7 +309,7 @@ async function reviewMailMetadata(tools,serviceName,call){
             for(const name of fallback){
                 args=planMetadataArgs(tools,'ZohoMCP_getSchema',serviceName,[name],{singular:true});
                 if(!args)return review;
-                const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),[name]);
+                const rows=readMailSchemas(await call('ZohoMCP_getSchema',args),[name],capture);
                 if(!rows)return {...review,stage:'metadata_error'};
                 review.schemas.push(...rows);
                 review.tools=REQUIRED_TOOLS.filter(n=>names.includes(n)||review.schemas.some(row=>row[0]===n));
