@@ -8,7 +8,9 @@
     "start": "node index.js",
     "auth:gmail": "node src/gmail/getToken.js",
     "sync": "node src/services/ingest.js",
-    "dashboard": "node src/dashboard/server.js"
+    "dashboard": "node src/dashboard/server.js",
+    "test": "node --test",
+    "verify:release": "node scripts/verify-release.js"
   },
   "dependencies": {
     "@google/generative-ai": "^0.21.0",
