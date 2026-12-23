@@ -43,3 +43,22 @@ test('shows confirmed sync time and partial first-import status without implying
     const multiple=state([{status:'active',last_sync_at:'2026-12-21T06:00:00Z'},{status:'active',last_sync_at:'2026-12-22T06:00:00Z'}]);
     assert.match(multiple.text,/Oldest last sync:.*21 Dec/);
 });
+
+
+test('two separate regional clients link to settings while shared client and one configured region use quick connect',async()=>{
+ for(const [regions,autoConnect,quick] of [[['IN','US'],false,false],[['IN','US'],true,true],[['US'],false,true],[['US','US'],true,false],[['unsafe'],true,false]]){
+   const {doc,elements}=fixture();
+   const control=createController(doc,async p=>({ok:true,json:async()=>p.includes('zoho')?{configured:true,accounts:[],regions,autoConnect}:[]}));
+   await control.refresh('owner');
+   assert.equal(elements['connector-zoho-quick'].classes.has('hidden'),!quick);
+   assert.equal(elements['connector-zoho-action'].classes.has('hidden'),quick);
+   assert.equal(elements['connector-zoho-action'].href,'/connect');
+ }
+});
+test('active account in an unconfigured data center needs attention',async()=>{
+ const {doc,elements}=fixture();
+ const control=createController(doc,async p=>({ok:true,json:async()=>p.includes('zoho')?{configured:true,accounts:[{status:'active',dc:'US',last_sync_at:'2026-12-22T06:00:00Z'}],regions:['IN'],autoConnect:false}:[]}));
+ await control.refresh('owner');
+ assert.match(elements['connector-zoho-status'].textContent,/Needs attention/);
+ assert.equal(elements['connector-zoho-quick'].classes.has('hidden'),true);
+});

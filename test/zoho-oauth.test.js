@@ -2,7 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
-const {zohoConfig,SCOPES,authorizationUrl,callbackRegionMatches,exchangeAuthorizationCode,getPrimaryMailbox,selectPrimaryMailbox,getZohoAccessToken,revokeZohoToken}=require('../src/zoho/oauth');
+const {zohoConfig,zohoConfigs,SCOPES,authorizationUrl,callbackRegionMatches,exchangeAuthorizationCode,getPrimaryMailbox,selectPrimaryMailbox,getZohoAccessToken,revokeZohoToken}=require('../src/zoho/oauth');
 const {STATE_COOKIE,STATE_TTL_MS,FIRST_SYNC_COOKIE,FIRST_SYNC_TTL_MS,createState,validState,sessionBinding,stateCookie,createInitialZohoSync,validInitialZohoSync,firstSyncCookie,consumeInitialZohoSync,saveMailbox,mountZohoConnect}=require('../src/routes/zohoConnect');
 const env={ZOHO_MAIL_ENABLED:'true',ZOHO_DC:'IN',ZOHO_CLIENT_ID:'test-id',ZOHO_CLIENT_SECRET:'test-secret',PUBLIC_BASE_URL:'https://workspace.example.test'};
 const workspaceId='11111111-1111-1111-1111-111111111111';
@@ -194,5 +194,92 @@ test('denial, invalid state, missing refresh token, failed storage never issue f
         if(outcome==='state')query.state='forged';
         const res=response();await s.handlers['GET /oauth2callback/zoho']({...s.callback,query},res);
         assert.notEqual(res.url,'/connect?zoho=ok');assert.equal(rawCookie(res,FIRST_SYNC_COOKIE),null);
+    }
+});
+
+const dualEnv={...env,ZOHO_CLIENT_ID_IN:'in-id',ZOHO_CLIENT_SECRET_IN:'in-secret',ZOHO_CLIENT_ID_US:'us-id',ZOHO_CLIENT_SECRET_US:'us-secret'};
+const sharedEnv={...dualEnv,ZOHO_CLIENT_ID_IN:'shared-id',ZOHO_CLIENT_ID_US:'shared-id'};
+test('both configured data centers are independent with no cross-region fallback',()=>{
+    const configs=zohoConfigs(dualEnv);
+    assert.deepEqual(configs.map(c=>[c.dc,c.clientId,c.clientSecret]),[['IN','in-id','in-secret'],['US','us-id','us-secret']]);
+    assert.equal(zohoConfig(dualEnv,'US').accountsBase,'https://accounts.zoho.com');
+    assert.equal(zohoConfig(dualEnv,'EU'),null);
+    assert.equal(zohoConfig({...dualEnv,ZOHO_CLIENT_SECRET_IN:''},'IN'),null);
+    assert.equal(zohoConfig(env,'US'),null);
+});
+test('single-region quick connect and dual separate-client region selection remain safe',async()=>{
+    const single=setup(), handler=single.handlers['POST /connect/zoho'];
+    let res=response();await handler(single.req(),res);
+    assert.equal(new URL(res.url).origin,'https://accounts.zoho.in');
+    const s=setup({env:dualEnv}),start=s.handlers['POST /connect/zoho'];
+    res=response();await start(s.req(),res);assert.equal(res.url,'/connect');
+    for(const dc of ['in','EU','https://evil.test',['IN'],null]) {
+        res=response();await start(s.req({body:{dc}}),res);
+        assert.equal(res.code,400);assert.equal(res.headers['Set-Cookie'],undefined);
+    }
+    for(const [dc,origin,clientId] of [['IN','https://accounts.zoho.in','in-id'],['US','https://accounts.zoho.com','us-id']]){
+        res=response();await start(s.req({body:{dc}}),res);
+        assert.equal(new URL(res.url).origin,origin);
+        assert.equal(new URL(res.url).searchParams.get('client_id'),clientId);
+        const state=rawCookie(res,STATE_COOKIE);assert.equal(state,new URL(res.url).searchParams.get('state'));
+        assert.equal(validState(zohoConfig(dualEnv,dc),workspaceId,sessionBinding(s.req().cookies),state,state,sign,safeEqual),true);
+    }
+});
+test('US explicit callback rejects India or arbitrary hosts and imports only its signed US mailbox',async()=>{
+    const s=setup({env:dualEnv}),start=s.handlers['POST /connect/zoho'],callback=s.handlers['GET /oauth2callback/zoho'];
+    let res=response();await start(s.req({body:{dc:'US'}}),res);
+    const state=rawCookie(res,STATE_COOKIE),cookies={...s.req().cookies,[STATE_COOKIE]:state};
+    const makeReq=query=>s.req({cookies,query:{state,code:'1000.code.value',...query}});
+    for(const query of [{location:'in','accounts-server':'https://accounts.zoho.in'},{location:'us','accounts-server':'https://evil.test'}]){
+        res=response();await callback(makeReq(query),res);assert.equal(res.url,'/connect?zoho=state');
+    }
+    assert.equal(s.calls.length,0);
+    res=response();await callback(makeReq({location:'us','accounts-server':'https://accounts.zoho.com'}),res);
+    assert.equal(res.url,'/connect?zoho=ok');
+    assert.deepEqual(s.calls.map(c=>c.url),['https://accounts.zoho.com/oauth/v2/token','https://mail.zoho.com/api/accounts']);
+    assert.equal(new URLSearchParams(s.calls[0].opts.body).get('client_id'),'us-id');
+    assert.equal(new URLSearchParams(s.calls[0].opts.body).get('client_secret'),'us-secret');
+    assert.equal(s.params[0].p[3],'US');
+    const intent=rawCookie(res,FIRST_SYNC_COOKIE);
+    assert.equal(consumeInitialZohoSync(s.req({cookies:{...s.req().cookies,[FIRST_SYNC_COOKIE]:intent}}),response(),s.pool,s.auth,dualEnv),'1');
+    assert.equal(consumeInitialZohoSync(s.req({cookies:{...s.req().cookies,[FIRST_SYNC_COOKIE]:intent}}),response(),s.pool,s.auth,env),null);
+});
+test('shared-client Multi-DC quick connect requires signed multi intent and exact regional callback hints',async()=>{
+    for(const [dc,origin,mailOrigin,secret] of [
+        ['IN','https://accounts.zoho.in','https://mail.zoho.in','in-secret'],
+        ['US','https://accounts.zoho.com','https://mail.zoho.com','us-secret']
+    ]){
+        const s=setup({env:sharedEnv}),start=s.handlers['POST /connect/zoho'],callback=s.handlers['GET /oauth2callback/zoho'];
+        let res=response();await start(s.req(),res);
+        assert.equal(new URL(res.url).origin,'https://accounts.zoho.com');
+        assert.equal(new URL(res.url).searchParams.get('client_id'),'shared-id');
+        const state=rawCookie(res,STATE_COOKIE),cookies={...s.req().cookies,[STATE_COOKIE]:state};
+        assert.equal(validState(zohoConfig(sharedEnv,dc),workspaceId,sessionBinding(cookies),state,state,sign,safeEqual),false);
+        const makeReq=query=>s.req({cookies,query:{state,code:'1000.code.value',...query}});
+        for(const query of [{},{location:dc},{location:dc,'accounts-server':'https://evil.test'},{location:'eu','accounts-server':origin},{location:[dc],'accounts-server':origin}]){
+            res=response();await callback(makeReq(query),res);assert.equal(res.url,'/connect?zoho=state');
+        }
+        assert.equal(s.calls.length,0);
+        res=response();await callback(makeReq({location:dc.toLowerCase(),'accounts-server':origin}),res);
+        assert.equal(res.url,'/connect?zoho=ok');
+        assert.deepEqual(s.calls.map(c=>c.url),[origin+'/oauth/v2/token',mailOrigin+'/api/accounts']);
+        assert.equal(new URLSearchParams(s.calls[0].opts.body).get('client_secret'),secret);
+        assert.equal(s.params[0].p[3],dc);
+    }
+});
+test('regional refresh and revoke use the stored mailbox DC with dual credentials',async()=>{
+    const calls=[];
+    for(const [dc,base,id,secret] of [['IN','https://accounts.zoho.in','in-id','in-secret'],['US','https://accounts.zoho.com','us-id','us-secret']]){
+        const account={provider:'zoho',dc,refresh_token_enc:'cipher'};
+        const opts={env:dualEnv,decryptToken:()=> '1000.refresh.token',fetchImpl:async(url,o)=>{calls.push({url,o});return json({access_token:'1000.access.token'})}};
+        assert.equal(await getZohoAccessToken(account,opts),'1000.access.token');
+        const refresh=calls.at(-1);
+        assert.equal(refresh.url,base+'/oauth/v2/token');
+        assert.equal(new URLSearchParams(refresh.o.body).get('client_id'),id);
+        assert.equal(new URLSearchParams(refresh.o.body).get('client_secret'),secret);
+        assert.equal(await revokeZohoToken(account,opts),true);
+        const revoke=calls.at(-1);
+        assert.equal(revoke.url,base+'/oauth/v2/revoke/token');
+        assert.equal(revoke.o.headers.Authorization,'Basic '+Buffer.from(id+':'+secret).toString('base64'));
     }
 });

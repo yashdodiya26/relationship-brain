@@ -12,9 +12,10 @@ async function refreshZohoState(accountId,button){
         const state=document.getElementById('zoho-account-state-'+accountId);
         const lastSync=document.getElementById('zoho-last-sync-'+accountId);
         const note=document.getElementById('zoho-account-note-'+accountId);
-        const connected=data.configured===true&&account?.status==='active';
+        const regionAvailable=!Array.isArray(data.regions)||data.regions.includes(account?.dc);
+        const connected=data.configured===true&&account?.status==='active'&&regionAvailable;
         if(state){
-            state.textContent=!data.configured?'Not enabled':!account?'Unavailable':connected?'Connected':'Reconnect needed';
+            state.textContent=!data.configured?'Not enabled':!account?'Unavailable':!regionAvailable?'Region setup required':connected?'Connected':'Reconnect needed';
             state.className='status '+(connected?'connected':'needs-attention');
         }
         if(lastSync)lastSync.textContent=dateLabel(account?.last_sync_at);

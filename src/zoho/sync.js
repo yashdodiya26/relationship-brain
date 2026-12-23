@@ -174,8 +174,8 @@ async function syncZohoAccount(pool,workspace,id,deps={}){
     checkScope(pool,workspace);
     if(!boundedId(id))throw new ZohoSyncError(400,'Invalid Zoho account');
     const {zohoConfig,getZohoAccessToken}=deps.oauth||require('./oauth');
-    const config=zohoConfig(deps.env);
-    if(!config||!Object.values(BASES).includes(config.mailBase))throw new ZohoSyncError(503,'Zoho Mail is not configured');
+    const fallback=zohoConfig(deps.env);
+    if(!fallback||!Object.values(BASES).includes(fallback.mailBase))throw new ZohoSyncError(503,'Zoho Mail is not configured');
     const now=typeof deps.now==='function'?deps.now:Date.now;
     const lease=crypto.randomUUID(),deadline=now()+TOTAL_SYNC_MS;
     const claim=await pool.query(`UPDATE email_accounts SET sync_lease_id=$3,sync_lease_until=now()+interval '90 seconds'
@@ -186,8 +186,11 @@ async function syncZohoAccount(pool,workspace,id,deps={}){
     const account=claim.rows[0];
     const result={fetched:0,imported:0,duplicates:0,skipped:0,errors:0,pending:false,window:'recent_inbox_sent'};
     try{
-        if(!numericId(account.provider_account_id)||account.dc!==config.dc||BASES[account.dc]!==config.mailBase)
+        if(!numericId(account.provider_account_id)||!Object.hasOwn(BASES,account.dc))
             throw new ZohoSyncError(409,'Zoho account requires reconnect','ZOHO_RECONNECT');
+        const config=zohoConfig(deps.env,account.dc);
+        if(!config||config.dc!==account.dc||BASES[account.dc]!==config.mailBase)
+            throw new ZohoSyncError(503,'Zoho Mail is not configured for this region','ZOHO_REGION_CONFIG');
         const token=await getZohoAccessToken(account,{env:deps.env,fetchImpl:deps.fetchImpl});
         const api='/api/accounts/'+account.provider_account_id;
         const call=(path,params,timeout)=>getData(config.mailBase,token,api+path,params,deps.fetchImpl||fetch,timeout);
@@ -248,7 +251,7 @@ async function syncZohoAccount(pool,workspace,id,deps={}){
         return result;
     }catch(err){
         const reconnect=err?.code==='ZOHO_RECONNECT';
-        await pool.query("UPDATE email_accounts SET sync_error=$4,status=CASE WHEN $5::boolean THEN 'needs_reconnect' ELSE status END WHERE organization_id=$1 AND id=$2 AND provider='zoho' AND sync_lease_id=$3",[workspace.id,id,lease,reconnect?'Zoho authorization expired. Reconnect required.':'Zoho sync interrupted; retry will re-read the current page. Some messages may already be saved.',reconnect]);
+        await pool.query("UPDATE email_accounts SET sync_error=$4,status=CASE WHEN $5::boolean THEN 'needs_reconnect' ELSE status END WHERE organization_id=$1 AND id=$2 AND provider='zoho' AND sync_lease_id=$3",[workspace.id,id,lease,reconnect?'Zoho authorization expired. Reconnect required.':err?.code==='ZOHO_REGION_CONFIG'?'Zoho Mail is not configured for this mailbox region. Contact your application administrator.':'Zoho sync interrupted; retry will re-read the current page. Some messages may already be saved.',reconnect]);
         if(reconnect)throw new ZohoSyncError(409,'Zoho account requires reconnect','ZOHO_RECONNECT');
         if(err instanceof ZohoSyncError)throw err;
         throw new ZohoSyncError(502,'Zoho sync interrupted; retry later');
@@ -259,8 +262,11 @@ async function syncZohoAccount(pool,workspace,id,deps={}){
 async function zohoStatus(pool,workspace,deps={}){
     checkScope(pool,workspace);
     const oauth=deps.oauth||require('./oauth');
-    const configured=!!oauth.zohoConfig(deps.env);
-    const {rows}=await pool.query("SELECT id,email,status,last_sync_at,sync_error,COALESCE(sync_lease_until>now(),false) AS busy FROM email_accounts WHERE organization_id=$1 AND provider='zoho' ORDER BY id",[workspace.id]);
-    return {configured,accounts:rows};
+    const configs=typeof oauth.zohoConfigs==='function'?oauth.zohoConfigs(deps.env):[oauth.zohoConfig(deps.env)].filter(Boolean);
+    const regions=configs.map(c=>c.dc).filter(dc=>Object.hasOwn(BASES,dc));
+    const inConfig=configs.find(c=>c.dc==='IN'),usConfig=configs.find(c=>c.dc==='US');
+    const autoConnect=!!(inConfig?.clientId&&usConfig?.clientId&&inConfig.clientId===usConfig.clientId);
+    const {rows}=await pool.query("SELECT id,email,status,dc,last_sync_at,sync_error,COALESCE(sync_lease_until>now(),false) AS busy FROM email_accounts WHERE organization_id=$1 AND provider='zoho' ORDER BY id",[workspace.id]);
+    return {configured:regions.length>0,regions,autoConnect,accounts:rows};
 }
 module.exports={ZohoSyncError,syncZohoAccount,zohoStatus,foldersToSync,normalizeMessage,externalId,plainText,extractAddresses,getData,INSERT_SQL,pageOffset,nextPageStart,splitDeadline};

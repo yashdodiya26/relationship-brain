@@ -16,7 +16,7 @@ function loadRoutes(config,query,token,initialId=null){
  return {handlers,...context.module.exports};
 }
 function res(){return {status(code){this.statusCode=code;return this},type(){return this},send(html){this.html=html;return this},sendStatus(code){this.statusCode=code;return this},redirect(url){this.redirected=url;return this}}}
-const accountRows=[{id:1,provider:'gmail',email:'gmail@example.test',status:'active',last_sync_at:null},{id:2,provider:'zoho',email:'<script>evil</script>',status:'active',last_sync_at:null}];
+const accountRows=[{id:1,provider:'gmail',email:'gmail@example.test',status:'active',last_sync_at:null},{id:2,provider:'zoho',dc:'IN',email:'<script>evil</script>',status:'active',last_sync_at:null}];
 test('Zoho configured only with explicit flag, credentials, supported DC and canonical HTTPS base',()=>{
  const {zohoConfigured}=loadRoutes(env,()=>{});
  assert.equal(zohoConfigured(env),true);
@@ -59,7 +59,7 @@ test('sync UI submits exact account ID to authenticated API and renders safe cou
  assert.equal(requests[0].url,'/api/zoho/sync');assert.equal(requests[0].opts.method,'POST');assert.equal(requests[0].opts.body,'{"accountId":2}');assert.equal(button.disabled,false);assert.match(status.textContent,/3 new messages imported/);
 });
 test('validated first-import intent marks just the matching active account',async()=>{
- const {handlers}=loadRoutes(env,async()=>({rows:[...accountRows,{id:3,provider:'zoho',email:'other@example.test',status:'active'}]}),null,'2');
+ const {handlers}=loadRoutes(env,async()=>({rows:[...accountRows,{id:3,provider:'zoho',dc:'IN',email:'other@example.test',status:'active'}]}),null,'2');
  const r=res();await handlers['GET /connect']({query:{},workspace:{role:'owner'}},r);
  assert.match(r.html,/data-account-id="2" data-initial-sync="true"/);
  assert.doesNotMatch(r.html,/data-account-id="3" data-initial-sync="true"/);
@@ -95,4 +95,47 @@ test('no server-rendered marker means no automatic sync',()=>{
  const ctx={document:{querySelectorAll:()=>[button],getElementById:()=>({})},location:{search:'?zoho=ok&accountId=2'},fetch:()=>{throw Error('Unexpected sync')}};
  vm.runInNewContext(read('src/dashboard/public/zoho-connect.js'),ctx);
  assert.equal(button.disabled,undefined);
+});
+
+test('regional Zoho clients give two one-click choices and reconnect each mailbox in its saved region',async()=>{
+ const both={...env,ZOHO_CLIENT_ID_US:'usclient',ZOHO_CLIENT_SECRET_US:'usprivate'};
+ const rows=[...accountRows,{id:3,provider:'zoho',dc:'US',email:'us@example.test',status:'active'}];
+ const {handlers}=loadRoutes(both,async(sql)=>{assert.match(sql,/status, dc, last_sync_at/);return {rows}});
+ const r=res();await handlers['GET /connect']({query:{},workspace:{role:'owner'}},r);
+ assert.match(r.html,/Choose your Zoho account region/);
+ assert.match(r.html,/name="dc" value="IN">Connect Zoho Mail · India/);
+ assert.match(r.html,/name="dc" value="US">Connect Zoho Mail · United States/);
+ assert.match(r.html,/Zoho Mail mailbox · India/);assert.match(r.html,/Zoho Mail mailbox · United States/);
+ assert.match(r.html,/name="dc" value="IN">Reconnect/);assert.match(r.html,/name="dc" value="US">Reconnect/);
+ assert.doesNotMatch(r.html,/usclient|usprivate/); // never expose raw configuration
+});
+test('shared regional client renders a single automatic connect while keeping saved-region reconnection',async()=>{
+ const shared={...env,ZOHO_CLIENT_ID_US:'client',ZOHO_CLIENT_SECRET_US:'usprivate'};
+ const rows=[...accountRows,{id:3,provider:'zoho',dc:'US',email:'us@example.test',status:'active'}];
+ const {handlers}=loadRoutes(shared,async()=>({rows}));
+ const r=res();await handlers['GET /connect']({query:{},workspace:{role:'owner'}},r);
+ assert.match(r.html,/class="button primary connect-zoho" type="submit">Connect another mailbox/);
+ assert.equal((r.html.match(/class="button primary connect-zoho"/g)||[]).length,1);
+ assert.doesNotMatch(r.html,/Choose your Zoho account region/);
+ assert.match(r.html,/name="dc" value="IN">Reconnect/);assert.match(r.html,/name="dc" value="US">Reconnect/);
+ assert.doesNotMatch(r.html,/usprivate/);
+});
+test('unconfigured account region has no sync, reconnect or automatic-import option',async()=>{
+ const rows=[...accountRows,{id:3,provider:'zoho',dc:'US',email:'us@example.test',status:'active'}];
+ const {handlers}=loadRoutes(env,async()=>({rows}),null,'3');
+ const r=res();await handlers['GET /connect']({query:{},workspace:{role:'owner'}},r);
+ assert.match(r.html,/Region setup required/);
+ assert.doesNotMatch(r.html,/data-account-id="3"|name="dc" value="US">Reconnect|data-initial-sync=/);
+ assert.match(r.html,/action="\/connect\/zoho\/disconnect\/3"/);
+});
+
+
+test('sync status refresh disables a mailbox if its saved region is no longer configured',async()=>{
+ const button={dataset:{accountId:'2'},addEventListener(_,fn){this.click=fn}},status={},state={};
+ const ctx={document:{querySelectorAll:()=>[button],getElementById:id=>id==='zoho-sync-status-2'?status:id==='zoho-account-state-2'?state:null},fetch:async url=>url==='/api/zoho/status'
+  ?{ok:true,json:async()=>({configured:true,regions:['IN'],accounts:[{id:2,dc:'US',status:'active'}]})}
+  :{ok:false,status:409}};
+ vm.runInNewContext(read('src/dashboard/public/zoho-connect.js'),ctx);
+ await button.click();
+ assert.equal(button.disabled,true);assert.equal(state.textContent,'Region setup required');
 });

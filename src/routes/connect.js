@@ -6,7 +6,7 @@ const pool = require('../db/pool');
 const { encrypt } = require('../security/crypto');
 const { sign, safeEqual, parseCookies, cookieString, auditSecurityEvent } = require('../security/auth');
 const { getRefreshToken } = require('../gmail/accounts');
-const {zohoConfig}=require('../zoho/oauth');
+const {zohoConfigs}=require('../zoho/oauth');
 const {consumeInitialZohoSync}=require('./zohoConnect');
 
 // Least privilege: read-only mail access. (No send, no modify, no calendar.)
@@ -32,7 +32,8 @@ const ZOHO_MESSAGES = {
     removed: 'Zoho mailbox disconnected from Relationship Brain. Imported messages are retained. Review Zoho Connected Apps to ensure provider authorization is revoked.'
 };
 
-function zohoConfigured(env=process.env) { return !!zohoConfig(env); }
+function zohoConfigured(env=process.env) { return zohoConfigs(env).length>0; }
+const REGION_LABELS={IN:'India',US:'United States'};
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -55,18 +56,24 @@ function createConnectRouter() {
         let rows;
         try {
             ({ rows } = await pool.query(
-                `SELECT id, provider, email, status, last_sync_at, sync_error, COALESCE(sync_lease_until>now(),false) AS busy FROM email_accounts WHERE provider IN ('gmail','zoho') ORDER BY provider,id`
+                `SELECT id, provider, email, status, dc, last_sync_at, sync_error, COALESCE(sync_lease_until>now(),false) AS busy FROM email_accounts WHERE provider IN ('gmail','zoho') ORDER BY provider,id`
             ));
         } catch (err) {
             console.error('[connect] list failed:', err.message);
             rows = null;
         }
         const accounts = rows || [];
-        const zohoEnabled = zohoConfigured();
-        const active = accounts.filter(a => a.status === 'active' && (a.provider === 'gmail' || zohoEnabled)).length;
-        const zohoActiveCount = zohoEnabled?accounts.filter(a=>a.provider==='zoho'&&a.status==='active').length:0;
+        const regionalConfigs=zohoConfigs(process.env);
+        const zohoRegions=regionalConfigs.map(config=>config.dc);
+        // Matching Client IDs indicate Zoho's multi-DC app; the callback
+        // validates the provider region before exchanging the authorization code.
+        const autoConnect=regionalConfigs.length===2&&!!regionalConfigs[0].clientId&&regionalConfigs[0].clientId===regionalConfigs[1].clientId;
+        const zohoEnabled = zohoRegions.length>0;
+        const regionEnabled = account => zohoRegions.includes(account.dc);
+        const active = accounts.filter(a => a.status === 'active' && (a.provider === 'gmail' || regionEnabled(a))).length;
+        const zohoActiveCount = accounts.filter(a=>a.provider==='zoho'&&a.status==='active'&&regionEnabled(a)).length;
         const activeZoho = zohoActiveCount>0;
-        const firstImportId = zohoEnabled&&typeof initialZohoSyncId==='string'&&/^[1-9]\d*$/.test(initialZohoSyncId)&&Number(initialZohoSyncId)<=2147483647&&accounts.some(a=>a.provider==='zoho'&&a.status==='active'&&!a.busy&&String(a.id)===initialZohoSyncId)?initialZohoSyncId:null;
+        const firstImportId = zohoEnabled&&typeof initialZohoSyncId==='string'&&/^[1-9]\d*$/.test(initialZohoSyncId)&&Number(initialZohoSyncId)<=2147483647&&accounts.some(a=>a.provider==='zoho'&&regionEnabled(a)&&a.status==='active'&&!a.busy&&String(a.id)===initialZohoSyncId)?initialZohoSyncId:null;
         const attention = accounts.length - active;
         const messageKey = typeof req.query.m === 'string' && Object.hasOwn(MESSAGES, req.query.m) ? req.query.m : '';
         const zohoKey = typeof req.query.zoho === 'string' && Object.hasOwn(ZOHO_MESSAGES, req.query.zoho) ? req.query.zoho : '';
@@ -78,22 +85,25 @@ function createConnectRouter() {
             return new Date(value).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true}) + ' IST';
         };
         const gmailIcon = '<span class="gmail-icon" aria-hidden="true">M</span>';
-        const zohoConnect = `<form method="post" action="/connect/zoho"><button class="button primary connect-zoho" type="submit">${activeZoho?'Connect another mailbox':'Connect Zoho Mail'} <span aria-hidden="true">→</span></button></form>`;
+        const zohoConnect = autoConnect
+            ? `<form method="post" action="/connect/zoho"><button class="button primary connect-zoho" type="submit">${activeZoho?'Connect another mailbox':'Connect Zoho Mail'} <span aria-hidden="true">→</span></button></form>`
+            : zohoRegions.map(dc=>`<form method="post" action="/connect/zoho"><button class="button primary connect-zoho" type="submit" name="dc" value="${dc}">${zohoRegions.length>1?'Connect Zoho Mail · '+REGION_LABELS[dc]:activeZoho?'Connect another mailbox':'Connect Zoho Mail'} <span aria-hidden="true">→</span></button></form>`).join('');
         const list = !rows ? '<div class="empty">Account list unavailable.</div>' : accounts.length ?
             accounts.map(a => {
                 const zoho = a.provider==='zoho';
                 const name = zoho?'Zoho Mail':'Gmail';
-                const connected = a.status==='active'&&(!zoho||zohoEnabled);
-                const state = zoho&&!zohoEnabled?'Not enabled':connected?'Connected':'Reconnect needed';
+                const accountRegionEnabled=zoho&&regionEnabled(a);
+                const connected = a.status==='active'&&(!zoho||accountRegionEnabled);
+                const state = zoho&&!zohoEnabled?'Not enabled':zoho&&!accountRegionEnabled?'Region setup required':connected?'Connected':'Reconnect needed';
                 const firstImport=zoho&&String(a.id)===firstImportId;
                 const syncLabel=a.busy?'Sync in progress':firstImport?'Preparing import…':a.last_sync_at?'Sync now':'Import emails';
-                const syncButton = zohoEnabled&&connected&&zoho? `<button class="button small zoho-sync" type="button" data-account-id="${Number(a.id)}" ${firstImport?'data-initial-sync="true"':''} ${a.busy?'disabled':''}>${syncLabel}</button><p class="sync-note" id="zoho-sync-status-${Number(a.id)}" role="status" aria-live="polite">${firstImport?'Preparing your first mailbox import…':''}</p>`:'';
-                const accountActions = zoho ? (zohoEnabled ? `${syncButton}<form method="post" action="/connect/zoho"><button class="button small" type="submit">Reconnect</button></form><form method="post" action="/connect/zoho/disconnect/${Number(a.id)}" onsubmit="return confirm('Disconnect this Zoho Mail mailbox? New emails will stop syncing.');"><button class="button small danger" type="submit">Disconnect</button></form>` : '<span class="provider-label">Setup required</span>') :
+                const syncButton = accountRegionEnabled&&connected? `<button class="button small zoho-sync" type="button" data-account-id="${Number(a.id)}" ${firstImport?'data-initial-sync="true"':''} ${a.busy?'disabled':''}>${syncLabel}</button><p class="sync-note" id="zoho-sync-status-${Number(a.id)}" role="status" aria-live="polite">${firstImport?'Preparing your first mailbox import…':''}</p>`:'';
+                const accountActions = zoho ? (zohoEnabled ? `${syncButton}${accountRegionEnabled?`<form method="post" action="/connect/zoho"><button class="button small" type="submit" name="dc" value="${a.dc}">Reconnect</button></form>`:'<span class="provider-label">Setup required</span>'}<form method="post" action="/connect/zoho/disconnect/${Number(a.id)}" onsubmit="return confirm('Disconnect this Zoho Mail mailbox? New emails will stop syncing.');"><button class="button small danger" type="submit">Disconnect</button></form>` : '<span class="provider-label">Setup required</span>') :
                     `${a.status !== 'active' ? '<a class="button small" href="/connect/google">Reconnect</a>' : ''}
                     <details class="account-menu"><summary class="button small">Manage <span aria-hidden="true">⌄</span></summary><div class="menu-body"><a class="menu-link" href="/connect/google">Reconnect with Google</a>
                     <form method="post" action="/connect/disconnect/${Number(a.id)}" onsubmit="return confirm('Disconnect this Gmail mailbox? New emails will stop syncing.');"><button class="menu-link danger" type="submit">Disconnect mailbox</button></form></div></details>`;
                 return `<article class="account-row">
-                <div class="account-identity"><span class="mail-avatar" aria-hidden="true">@</span><div class="account-text"><strong>${esc(a.email)}</strong><span>${name} mailbox</span></div></div>
+                <div class="account-identity"><span class="mail-avatar" aria-hidden="true">@</span><div class="account-text"><strong>${esc(a.email)}</strong><span>${name} mailbox${zoho&&Object.hasOwn(REGION_LABELS,a.dc)?' · '+REGION_LABELS[a.dc]:''}</span></div></div>
                 <div class="account-status"><span class="status ${connected?'connected':'needs-attention'}" ${zoho?'id="zoho-account-state-'+Number(a.id)+'"':''}><span></span>${state}</span></div>
                 <div class="sync-date"><span class="mobile-label">Last sync</span><span ${zoho?'id="zoho-last-sync-'+Number(a.id)+'"':''}>${esc(dateLabel(a.last_sync_at))}</span>${zoho?`<p class="provider-label" id="zoho-account-note-${Number(a.id)}" ${a.sync_error?'':'hidden'}>Last sync needs attention</p>`:''}</div>
                 <div class="account-actions">${accountActions}</div>
@@ -124,7 +134,7 @@ ${role === 'owner' && req.workspace?.legacy === false ? '<a class="side-link" hr
 <main class="main"><header class="topbar"><div><div class="crumb">Workspace / Administration</div><div class="top-title">Integration settings</div></div><div class="role"><span class="role-icon" aria-hidden="true">●</span>${esc(role)}</div></header>
 <div class="content"><div class="page-heading"><div><h1>Connected services</h1><p class="sub">Connect your email once. Review permissions, import history and manage access in one place.</p></div><a class="button" href="/">← Back to dashboard</a></div>${note}${zohoNote}
 <div class="grid"><div class="providers"><section class="card"><div class="provider-heading">${gmailIcon}<div><h2>Gmail</h2><p class="provider-label">Email integration</p></div></div><p class="provider-copy">Connect your Google account to import email threads and keep your customer communication history up to date.</p><div class="provider-bottom"><span>Read-only Google authorization</span><a class="button primary" href="/connect/google">+ Connect Gmail</a></div></section>
-<section class="card zoho-card"><div class="provider-heading"><span class="zoho-icon" aria-hidden="true">Z</span><div><h2>Zoho Mail</h2><p class="provider-label">Email · read-only</p></div>${activeZoho?'<span class="provider-state">' + zohoActiveCount + ' connected</span>':''}</div><p class="provider-copy">Approve access in Zoho. We import your Inbox and Sent email into your workspace for relationship history.</p><ul class="provider-permissions"><li>Reads messages and mailbox metadata</li><li>Cannot send, edit or delete email</li><li>Starts a bounded first import after approval</li></ul><div class="provider-bottom"><span>${zohoEnabled?'Continue securely with Zoho':'Setup required · contact your Relationship Brain administrator'}</span>${zohoEnabled?zohoConnect:''}</div></section></div>
+<section class="card zoho-card"><div class="provider-heading"><span class="zoho-icon" aria-hidden="true">Z</span><div><h2>Zoho Mail</h2><p class="provider-label">Email · read-only</p></div>${activeZoho?'<span class="provider-state">' + zohoActiveCount + ' connected</span>':''}</div><p class="provider-copy">Approve access in Zoho. We import your Inbox and Sent email into your workspace for relationship history.</p><ul class="provider-permissions"><li>Reads messages and mailbox metadata</li><li>Cannot send, edit or delete email</li><li>Starts a bounded first import after approval</li></ul><div class="provider-bottom"><span>${zohoEnabled?(zohoRegions.length>1&&!autoConnect?'Choose your Zoho account region':'Continue securely with Zoho'):'Setup required · contact your Relationship Brain administrator'}</span>${zohoEnabled?zohoConnect:''}</div></section></div>
 <section class="card"><h2>Mailbox status</h2><div class="status-grid"><div class="status-line"><span>Connected</span><strong>${rows ? active : '—'}</strong></div><div class="status-line"><span>Needs attention</span><strong>${rows ? attention : '—'}</strong></div></div></section></div>
 <section class="card accounts"><div class="card-header"><div><h2>Connected accounts</h2><p class="sub">Review account health and the last successful sync.</p></div><div class="account-header-actions"><span class="account-count">${rows ? accounts.length + ' account' + (accounts.length === 1 ? '' : 's') : 'Unavailable'}</span><a class="button small" href="/connect">Refresh status</a><a class="button small" href="/inbox.html">Open Unified Inbox</a></div></div><div class="account-table-head"><span>Mailbox</span><span>Status</span><span>Last sync (IST)</span><span>Actions</span></div>${list}</section>
 <section class="permissions"><span class="permission-icon" aria-hidden="true">✓</span><div><strong>Read-only mailbox access</strong><p>Relationship Brain reads email data using the provider's read-only permission. It cannot send, modify or delete email in your connected mailbox. Zoho imports email text, subject, sender and timestamps from Inbox and Sent; attachments are not downloaded. Imports may require multiple sync requests. Disconnecting stops new imports; existing imported records are retained.</p></div></section>

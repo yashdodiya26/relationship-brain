@@ -94,6 +94,7 @@ app.post('/api/sync/gmail', async (req, res) => {
     }
 });
 
+app.use('/connect/zoho',express.urlencoded({extended:false,limit:'2kb'}));
 require('../routes/zohoConnect').mountZohoConnect(app,pool);
 require('../routes/zohoSync').mountZohoSync(app,pool);
 app.use(createConnectRouter());

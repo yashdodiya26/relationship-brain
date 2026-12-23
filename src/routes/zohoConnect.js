@@ -2,7 +2,7 @@
 const crypto=require('node:crypto');
 const {hasTenantReadScope}=require('../services/tenantReadScope');
 const {encrypt}=require('../security/crypto');
-const {zohoConfig,CALLBACK,authorizationUrl,callbackRegionMatches,exchangeAuthorizationCode,getPrimaryMailbox,revokeZohoToken}=require('../zoho/oauth');
+const {zohoConfigs,CALLBACK,authorizationUrl,callbackRegionMatches,exchangeAuthorizationCode,getPrimaryMailbox,revokeZohoToken}=require('../zoho/oauth');
 
 const STATE_COOKIE='__Secure-rb_zoho_oauth_state';
 const STATE_TTL_MS=10*60*1000;
@@ -38,6 +38,15 @@ function sessionBinding(cookies){
 function stateCookie(state,maxAgeMs){
     return STATE_COOKIE+'='+encodeURIComponent(state)+'; Path='+CALLBACK+'; HttpOnly; Secure; SameSite=Lax; Max-Age='+Math.floor(maxAgeMs/1000);
 }
+// Zoho Multi-DC applications share one client ID across regional
+// configurations. Start consent on the US authorization host; only a
+// separately signed multi-DC state may accept either configured DC.
+function multiConfig(configs){
+    if(configs.length!==2)return null;
+    const us=configs.find(c=>c.dc==='US'),inConfig=configs.find(c=>c.dc==='IN');
+    if(!us||!inConfig||us.clientId!==inConfig.clientId||us.redirectUri!==inConfig.redirectUri)return null;
+    return {stateConfig:{dc:'MULTI',redirectUri:us.redirectUri},authorizationConfig:us};
+}
 function scoped(pool,req){
     return hasTenantReadScope(pool,req.workspace);
 }
@@ -71,9 +80,13 @@ function consumeInitialZohoSync(req,res,pool,auth=require('../security/auth'),en
         if(value===undefined)return null;
         res.append('Set-Cookie',firstSyncCookie('',0));
         res.setHeader('Cache-Control','no-store');
-        const cfg=zohoConfig(env);
-        if(!cfg||(req.method&&req.method!=='GET')||!scoped(pool,req))return null;
-        return validInitialZohoSync(cfg,req.workspace.id,sessionBinding(cookies),value,auth.sign,auth.safeEqual);
+        const configs=zohoConfigs(env);
+        if(!configs.length||(req.method&&req.method!=='GET')||!scoped(pool,req))return null;
+        const binding=sessionBinding(cookies);
+        // Match the signed data-center binding; never let the browser choose
+        // a different region for an already issued first-import intent.
+        const matches=configs.map(cfg=>validInitialZohoSync(cfg,req.workspace.id,binding,value,auth.sign,auth.safeEqual)).filter(Boolean);
+        return matches.length===1?matches[0]:null;
     }catch(_){return null;}
 }
 
@@ -106,13 +119,20 @@ async function disconnectMailbox(pool,workspaceId,id){
 function mountZohoConnect(app,pool,{env=process.env,fetchImpl=fetch,encryptToken=encrypt,auth=require('../security/auth')}={}){
     const {sign,safeEqual,parseCookies,auditSecurityEvent}=auth;
     app.post('/connect/zoho',(req,res)=>{
-        const cfg=zohoConfig(env);
-        if(!cfg)return res.sendStatus(404);
+        const configs=zohoConfigs(env);
+        if(!configs.length)return res.sendStatus(404);
         if(!scoped(pool,req))return res.sendStatus(403);
         const binding=sessionBinding(parseCookies(req));
         if(!binding)return res.sendStatus(403);
+        const dc=req.body?.dc;
+        const multi=dc===undefined?multiConfig(configs):null;
+        if(dc===undefined&&configs.length>1&&!multi)return res.redirect(303,'/connect');
+        // A missing selection is safe in single-region or shared-client
+        // Multi-DC mode. Explicit values must match a configured DC exactly.
+        const cfg=multi?multi.authorizationConfig:dc===undefined?configs[0]:typeof dc==='string'?configs.find(c=>c.dc===dc):null;
+        if(!cfg)return res.sendStatus(400);
         try{
-            const state=createState(cfg,req.workspace.id,binding,sign);
+            const state=createState(multi?multi.stateConfig:cfg,req.workspace.id,binding,sign);
             res.setHeader('Referrer-Policy','no-referrer');
             res.setHeader('Cache-Control','no-store');
             // Starting another consent flow discards any previous first-import intent.
@@ -122,8 +142,8 @@ function mountZohoConnect(app,pool,{env=process.env,fetchImpl=fetch,encryptToken
         }catch(_){return result(res,'error');}
     });
     app.get(CALLBACK,async(req,res)=>{
-        const cfg=zohoConfig(env);
-        if(!cfg)return res.sendStatus(404);
+        const configs=zohoConfigs(env);
+        if(!configs.length)return res.sendStatus(404);
         if(!scoped(pool,req))return res.sendStatus(403);
         const cookies=parseCookies(req);
         res.append('Set-Cookie',stateCookie('',0));
@@ -131,8 +151,25 @@ function mountZohoConnect(app,pool,{env=process.env,fetchImpl=fetch,encryptToken
         res.setHeader('Cache-Control','no-store');
         try{
             const query=req.query||{};
-            if(!validState(cfg,req.workspace.id,sessionBinding(cookies),query.state,cookies[STATE_COOKIE],sign,safeEqual)||
-                !callbackRegionMatches(query,cfg))return result(res,'state');
+            const binding=sessionBinding(cookies);
+            // Resolve the data center by the signed state and cookie, not the
+            // callback's untrusted location or accounts-server parameter.
+            const matches=configs.filter(cfg=>validState(cfg,req.workspace.id,binding,query.state,cookies[STATE_COOKIE],sign,safeEqual));
+            let cfg;
+            if(matches.length===1){
+                cfg=matches[0];
+                if(!callbackRegionMatches(query,cfg))return result(res,'state');
+            }else if(matches.length===0){
+                const multi=multiConfig(configs);
+                if(!multi||!validState(multi.stateConfig,req.workspace.id,binding,query.state,cookies[STATE_COOKIE],sign,safeEqual))return result(res,'state');
+                // This flow is region-flexible only because the state signed
+                // that intent at consent start. Require both callback hints,
+                // then match against the fixed DC allowlist, never a URL
+                // supplied by the provider or browser.
+                const location=typeof query.location==='string'?query.location.toUpperCase():null;
+                cfg=configs.find(c=>c.dc===location);
+                if(!cfg||query['accounts-server']!==cfg.accountsBase||!callbackRegionMatches(query,cfg))return result(res,'state');
+            }else return result(res,'state');
             if(query.error!==undefined)return result(res,'denied');
             if(typeof query.code!=='string')return result(res,'state');
             const tokens=await exchangeAuthorizationCode(cfg,query.code,fetchImpl);
@@ -155,8 +192,7 @@ function mountZohoConnect(app,pool,{env=process.env,fetchImpl=fetch,encryptToken
         }
     });
     app.post('/connect/zoho/disconnect/:id',async(req,res)=>{
-        const cfg=zohoConfig(env);
-        if(!cfg)return res.sendStatus(404);
+        if(!zohoConfigs(env).length)return res.sendStatus(404);
         if(!scoped(pool,req))return res.sendStatus(403);
         const id=req.params?.id;
         if(typeof id!=='string'||!ID_RE.test(id)||Number(id)>2147483647)return res.sendStatus(400);

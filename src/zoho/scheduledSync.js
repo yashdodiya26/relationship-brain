@@ -11,6 +11,7 @@ const CLAIM_SQL=`WITH candidate AS (
     SELECT a.id,a.organization_id
     FROM public.email_accounts a
     WHERE a.provider='zoho' AND a.status='active'
+    AND a.dc=ANY($1::text[])
     AND (a.sync_lease_until IS NULL OR a.sync_lease_until<now())
     AND (a.zoho_last_worker_at IS NULL OR a.zoho_last_worker_at<now()-interval '90 seconds')
     ORDER BY a.zoho_last_worker_at ASC NULLS FIRST,a.id
@@ -27,9 +28,12 @@ const empty=configured=>({configured,accountsProcessed:0,fetched:0,imported:0,du
 async function runScheduledZohoSync(pool,deps={}){
     const env=deps.env||process.env;
     const oauth=deps.oauth||require('./oauth');
-    if(env.ZOHO_BACKGROUND_SYNC_ENABLED!=='true'||!oauth.zohoConfig(env))return empty(false);
+    if(env.ZOHO_BACKGROUND_SYNC_ENABLED!=='true')return empty(false);
+    const configs=typeof oauth.zohoConfigs==='function'?oauth.zohoConfigs(env):[oauth.zohoConfig(env)].filter(Boolean);
+    const regions=configs.map(c=>c.dc).filter(dc=>dc==='IN'||dc==='US');
+    if(!regions.length)return empty(false);
     const result=empty(true);
-    const {rows}=await pool.systemQuery(CLAIM_SQL);
+    const {rows}=await pool.systemQuery(CLAIM_SQL,[regions]);
     if(!rows.length)return result;
     const row=rows[0];
     const workspace={id:row.organization_id,name:row.name,role:'owner',legacy:row.slug==='default'};

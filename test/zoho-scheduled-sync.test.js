@@ -70,7 +70,7 @@ test('claims one eligible active Zoho mailbox by fair attempt order, skips locks
 test('scheduler constructs scope exclusively from DB claim and calls the manual scoped importer',async()=>{
     const m=harness();
     const result=await runScheduledZohoSync(m.pool,m.deps);
-    assert.deepEqual(m.calls,[['system',CLAIM_SQL,[]],['scope',ws],['import',ws,7]]);
+    assert.deepEqual(m.calls,[['system',CLAIM_SQL,[[['IN']]]],['scope',ws],['import',ws,7]]);
     assert.deepEqual(result,{configured:true,accountsProcessed:1,fetched:3,imported:1,
         duplicates:1,skipped:1,errors:0,pending:1,busy:0});
     const legacy=harness({rows:[{...row,slug:'default'}]});
@@ -83,7 +83,7 @@ test('no eligible mailbox means no tenant or provider access',async()=>{
     const result=await runScheduledZohoSync(m.pool,m.deps);
     assert.equal(result.configured,true);
     assert.equal(result.accountsProcessed,0);
-    assert.deepEqual(m.calls,[['system',CLAIM_SQL,[]]]);
+    assert.deepEqual(m.calls,[['system',CLAIM_SQL,[[['IN']]]]]);
 });
 
 test('failed importer yields aggregate stats only (no provider credentials or error detail)',async()=>{
@@ -162,4 +162,17 @@ test('deployment wires protected cron before interactive session and migration i
     assert.match(migration,/CREATE INDEX IF NOT EXISTS idx_email_accounts_zoho_worker/i);
     assert.doesNotMatch(migration,/\bDROP\b|\bDELETE\b|\bTRUNCATE\b/i);
     assert.match(read('.env.example'),/^ZOHO_BACKGROUND_SYNC_ENABLED=false$/m);
+});
+
+test('scheduler only claims configured regions and safely rotates India and US together',async()=>{
+    const m=harness({config:{zohoConfigs:()=>[{dc:'IN'},{dc:'US'}]}});
+    await runScheduledZohoSync(m.pool,m.deps);
+    assert.deepEqual(m.calls[0],['system',CLAIM_SQL,[[['IN','US']]]]);
+    assert.match(CLAIM_SQL,/a\.dc=ANY\(\$1::text\[\]\)/);
+    const us=harness({config:{zohoConfigs:()=>[{dc:'US'}]}});
+    await runScheduledZohoSync(us.pool,us.deps);
+    assert.deepEqual(us.calls[0],['system',CLAIM_SQL,[[['US']]]]);
+    const none=harness({config:{zohoConfigs:()=>[]}});
+    assert.equal((await runScheduledZohoSync(none.pool,none.deps)).configured,false);
+    assert.deepEqual(none.calls,[]);
 });

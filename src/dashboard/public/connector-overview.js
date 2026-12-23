@@ -21,6 +21,23 @@
         const oldest=Math.min(...times);
         return {text:label+' · '+(count===1?'Last sync: ':'Oldest last sync: ')+syncDate.format(new Date(oldest))+' IST',action:'Manage',quick:false};
     }
+    function zohoState(data){
+        if(typeof data?.configured!=='boolean')return state(null);
+        const regions=data.regions;
+        // A mailbox whose stored region is not configured cannot sync, even
+        // when another regional client is configured and the row says active.
+        const accounts=Array.isArray(data.accounts)&&Array.isArray(regions)
+            ?data.accounts.map(a=>a?.status==='active'&&!regions.includes(a.dc)?{...a,status:'needs_reconnect'}:a):data.accounts;
+        const value=state(accounts,data.configured);
+        // Quick form has no region input. A shared multi-DC client can auto-route
+        // through Zoho. Otherwise send customers to their region chooser.
+        if(value.quick&&regions!==undefined){
+            const valid=Array.isArray(regions)&&regions.every(dc=>['IN','US'].includes(dc))&&new Set(regions).size===regions.length;
+            const canQuick=valid&&(regions.length===1||(regions.length===2&&data.autoConnect===true));
+            if(!canQuick)return {...value,quick:false};
+        }
+        return value;
+    }
     function createController(doc,fetcher,now=Date.now) {
         let epoch=0,last=-Infinity,busy=false;
         const by=id=>doc.getElementById(id);
@@ -44,7 +61,7 @@
             try{
                 await Promise.all([
                     read('/api/gmail/status').then(data=>{if(epoch===current)render('gmail',state(data));}).catch(()=>{if(epoch===current)render('gmail',unavailable());}),
-                    read('/api/zoho/status').then(data=>{if(epoch===current)render('zoho',typeof data?.configured==='boolean'?state(data.accounts,data.configured):unavailable());}).catch(()=>{if(epoch===current)render('zoho',unavailable());})
+                    read('/api/zoho/status').then(data=>{if(epoch===current)render('zoho',zohoState(data));}).catch(()=>{if(epoch===current)render('zoho',unavailable());})
                 ]);
             }finally{if(epoch===current)busy=false;}
         }

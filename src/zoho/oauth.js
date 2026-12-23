@@ -20,12 +20,24 @@ function canonicalOrigin(value){
         return url.protocol==='https:'&&!url.username&&!url.password&&url.pathname==='/'&&!url.search&&!url.hash?url.origin:null;
     }catch(_){return null;}
 }
-function zohoConfig(env=process.env){
-    const dc=String(env.ZOHO_DC||'').toUpperCase();
+// Credentials are region-specific. Legacy credentials can only serve their
+// explicitly selected data center; never fall back across regions or combine
+// half of a regional credential pair with a legacy secret.
+function zohoConfig(env=process.env,region){
+    if(region===undefined)return zohoConfigs(env)[0]||null;
+    const dc=typeof region==='string'?region.toUpperCase():'';
     const publicOrigin=canonicalOrigin(env.PUBLIC_BASE_URL);
-    if(env.ZOHO_MAIL_ENABLED!=='true'||!Object.hasOwn(DC,dc)||!publicOrigin||
-       !boundedCredential(env.ZOHO_CLIENT_ID)||!boundedCredential(env.ZOHO_CLIENT_SECRET))return null;
-    return {dc,...DC[dc],clientId:env.ZOHO_CLIENT_ID,clientSecret:env.ZOHO_CLIENT_SECRET,redirectUri:publicOrigin+CALLBACK};
+    if(env.ZOHO_MAIL_ENABLED!=='true'||!Object.hasOwn(DC,dc)||!publicOrigin)return null;
+    let clientId=env['ZOHO_CLIENT_ID_'+dc],clientSecret=env['ZOHO_CLIENT_SECRET_'+dc];
+    if(!clientId&&!clientSecret&&String(env.ZOHO_DC||'').toUpperCase()===dc){
+        clientId=env.ZOHO_CLIENT_ID;
+        clientSecret=env.ZOHO_CLIENT_SECRET;
+    }
+    if(!boundedCredential(clientId)||!boundedCredential(clientSecret))return null;
+    return {dc,...DC[dc],clientId,clientSecret,redirectUri:publicOrigin+CALLBACK};
+}
+function zohoConfigs(env=process.env){
+    return Object.keys(DC).map(dc=>zohoConfig(env,dc)).filter(Boolean);
 }
 class ZohoOAuthError extends Error{
     constructor(code='ZOHO_PROVIDER_ERROR'){super(code);this.name='ZohoOAuthError';this.code=code;}
@@ -98,7 +110,7 @@ async function getPrimaryMailbox(cfg,accessToken,fetchImpl=fetch){
     return selectPrimaryMailbox(data.data);
 }
 async function getZohoAccessToken(account,{fetchImpl=fetch,decryptToken=decrypt,env=process.env}={}){
-    const cfg=zohoConfig(env);
+    const cfg=zohoConfig(env,account?.dc||null);
     if(!cfg||account?.provider!=='zoho'||account.dc!==cfg.dc||
        typeof account.refresh_token_enc!=='string')throw new ZohoOAuthError('ZOHO_CONFIG_ERROR');
     let token;
@@ -107,7 +119,7 @@ async function getZohoAccessToken(account,{fetchImpl=fetch,decryptToken=decrypt,
     return (await tokenRequest(cfg,{grant_type:'refresh_token',refresh_token:token},fetchImpl)).accessToken;
 }
 async function revokeZohoToken(account,{fetchImpl=fetch,decryptToken=decrypt,env=process.env}={}){
-    const cfg=zohoConfig(env);
+    const cfg=zohoConfig(env,account?.dc||null);
     if(!cfg||account?.provider!=='zoho'||account.dc!==cfg.dc)return false;
     try{
         const token=decryptToken(account.refresh_token_enc);
@@ -120,5 +132,5 @@ async function revokeZohoToken(account,{fetchImpl=fetch,decryptToken=decrypt,env
         return !!response.ok;
     }catch(_){return false;}
 }
-module.exports={DC,SCOPES,CALLBACK,ZohoOAuthError,zohoConfig,authorizationUrl,callbackRegionMatches,
+module.exports={DC,SCOPES,CALLBACK,ZohoOAuthError,zohoConfig,zohoConfigs,authorizationUrl,callbackRegionMatches,
     exchangeAuthorizationCode,selectPrimaryMailbox,getPrimaryMailbox,getZohoAccessToken,revokeZohoToken,remoteId};

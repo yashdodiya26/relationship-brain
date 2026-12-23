@@ -18,11 +18,11 @@ const row=(folder,id='1709887058769100001')=>({messageId:id,folderId:folder.fold
     toAddress:folder.name==='Inbox'?'owner@example.com':'Customer <bob@example.com>',subject:'Status'});
 const ok=data=>new Response(JSON.stringify({status:{code:200},data}),{status:200});
 const oauth={zohoConfig:()=>({dc:'IN',mailBase:'https://mail.zoho.in'}),getZohoAccessToken:async a=>{assert.equal(a.refresh_token_enc,'encrypted');return 'access-token';}};
-function mock({busy=false,duplicate=false,lost=false,fail=false,state=null}={}){
+function mock({busy=false,duplicate=false,lost=false,fail=false,state=null,mailbox=account}={}){
     const calls=[],requests=[];
     const pool={currentWorkspace:()=>ws,query:async(sql,params)=>{
         calls.push({sql,params});
-        if(sql.startsWith('UPDATE email_accounts SET sync_lease_id=$3'))return{rows:busy?[]:[{...account,sync_state:state}]};
+        if(sql.startsWith('UPDATE email_accounts SET sync_lease_id=$3'))return{rows:busy?[]:[{...mailbox,sync_state:state}]};
         if(sql.includes('WITH held AS MATERIALIZED'))return{rows:[{held:!lost,imported:!lost}]};
         if(sql.startsWith('SELECT 1 FROM messages'))return{rows:duplicate?[{exists:1}]:[]};
         if(sql.startsWith('SELECT id,email,status'))return{rows:[{id:7,email:account.email,status:'active',busy:false}]};
@@ -97,7 +97,7 @@ test('lease lost or upstream error releases lease without reporting complete syn
 });
 test('status returns only safe fields; routes aliases and GET status registered',async()=>{
     const m=mock();
-    assert.deepEqual(await zohoStatus(m.pool,ws,m.deps),{configured:true,accounts:[{id:7,email:account.email,status:'active',busy:false}]});
+    assert.deepEqual(await zohoStatus(m.pool,ws,m.deps),{configured:true,regions:['IN'],autoConnect:false,accounts:[{id:7,email:account.email,status:'active',busy:false}]});
     assert.doesNotMatch(m.calls[0].sql,/refresh_token_enc/);
     const routes={};mountZohoSync({get:(p,h)=>routes['GET '+p]=h,post:(p,h)=>routes['POST '+p]=h},m.pool,m.deps);
     assert.deepEqual(Object.keys(routes),['GET /api/zoho/status','POST /api/zoho/sync','POST /api/sync/zoho']);
@@ -164,4 +164,38 @@ test('real Inbox upstream failure still attempts Sent, history-only failure pres
     assert.equal(final.params[3].zoho.Sent.start,21);
     assert.equal(final.params[3].zoho.nextHistoryFolder,'Sent');
     assert.match(final.params[4],/cursor was retained/);
+});
+
+test('multi-region sync uses saved mailbox region, not the default config',async()=>{
+    const m=mock({mailbox:{...account,dc:'US'}});
+    const regions=[];
+    m.deps.oauth={
+        zohoConfig:(_env,dc)=>{regions.push(dc);return dc==='US'?{dc:'US',mailBase:'https://mail.zoho.com'}:{dc:'IN',mailBase:'https://mail.zoho.in'};},
+        getZohoAccessToken:async a=>{assert.equal(a.dc,'US');return 'us-token';}
+    };
+    const result=await syncZohoAccount(m.pool,ws,7,m.deps);
+    assert.equal(result.imported,2);
+    assert.deepEqual(regions,[undefined,'US']);
+    assert.ok(m.requests.every(r=>r.url.origin==='https://mail.zoho.com'&&r.opts.headers.Authorization==='Zoho-oauthtoken us-token'));
+});
+test('unconfigured supported mailbox region never uses another region token or marks reconnect',async()=>{
+    const m=mock({mailbox:{...account,dc:'US'}});
+    m.deps.oauth={zohoConfig:(_env,dc)=>dc==='US'?null:{dc:'IN',mailBase:'https://mail.zoho.in'},
+        getZohoAccessToken:async()=>assert.fail('Must not retrieve token for unconfigured US region')};
+    await assert.rejects(syncZohoAccount(m.pool,ws,7,m.deps),{status:503,code:'ZOHO_REGION_CONFIG'});
+    assert.equal(m.requests.length,0);
+    const saved=m.calls.find(c=>c.sql.includes('status=CASE'));
+    assert.equal(saved.params[4],false);
+    assert.match(saved.params[3],/not configured for this mailbox region/);
+    assert.match(m.calls.at(-1).sql,/sync_lease_id=NULL/);
+});
+
+test('status advertises auto-detection only for same-client multi-DC setup without exposing IDs',async()=>{
+    const m=mock();
+    m.deps.oauth={zohoConfigs:()=>[{dc:'IN',clientId:'private-client-id'},{dc:'US',clientId:'private-client-id'}]};
+    const same=await zohoStatus(m.pool,ws,m.deps);
+    assert.deepEqual(same.regions,['IN','US']);assert.equal(same.autoConnect,true);
+    assert.doesNotMatch(JSON.stringify(same),/private-client-id/);
+    m.deps.oauth={zohoConfigs:()=>[{dc:'IN',clientId:'in'},{dc:'US',clientId:'us'}]};
+    assert.equal((await zohoStatus(m.pool,ws,m.deps)).autoConnect,false);
 });
