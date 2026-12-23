@@ -3,6 +3,8 @@ const crypto = require('crypto');
 const pool = require('../db/pool');
 const { canUseTenantRole, selectTenantMembership } = require('./workspaceAccess');
 const { canonicalOrigin } = require('./manualInvites');
+const { sendAuthPage } = require('./authPages');
+const onboarding = require('./onboarding');
 
 const COOKIE = 'rb_session';
 const EMPLOYEE_COOKIE = 'rb_employee_access';
@@ -153,27 +155,17 @@ function requireSameOriginForWrites(req,res,next) {
     return reject('missing_origin','Request origin required');
 }
 
-function loginPage(error) {
-    return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Relationship Brain - Login</title>
-<style>body{font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;background:#f4f5f7;margin:0}
-form{background:#fff;padding:32px;border-radius:12px;box-shadow:0 2px 12px #0001;width:320px}
-h1{font-size:20px;margin:0 0 16px}input,button{width:100%;padding:10px;font-size:15px;box-sizing:border-box;margin-top:10px}
-button{background:#1a73e8;color:#fff;border:0;border-radius:6px;cursor:pointer}.err{color:#c62828;font-size:14px;margin-top:8px}</style></head>
-<body><form method="post" action="/login"><h1>Relationship Brain</h1>
-<input type="password" name="password" placeholder="Password" autofocus required>
-<button type="submit">Login</button>${error ? `<div class="err">${error}</div>` : ''}</form></body></html>`;
+function authOptions(extra={}) {
+    const employeeEnabled=!!employeeConfig();
+    return {
+        employeeEnabled,
+        registrationEnabled:employeeEnabled&&onboarding.registrationEnabled(),
+        setupEnabled:employeeEnabled&&process.env.WORKSPACE_ONBOARDING_ENABLED==='true',
+        legacyEnabled:!!process.env.DASHBOARD_PASSWORD,
+        ...extra
+    };
 }
 
-
-function recoveryPage(res,title,body,script) {
-    const nonce=crypto.randomBytes(18).toString('base64');
-    res.setHeader('Content-Security-Policy',`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
-    return res.type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | Relationship Brain</title><style nonce="${nonce}">body{font:16px system-ui;background:#f4f5f7;margin:0;min-height:100vh;display:grid;place-items:center}main{background:#fff;padding:28px;border-radius:12px;width:min(380px,84vw);box-shadow:0 2px 12px #0001}h1{font-size:24px;margin:0 0 16px}label{display:block;margin:12px 0}input,button{box-sizing:border-box;width:100%;padding:10px;font:inherit;margin-top:6px}button{background:#1a73e8;color:#fff;border:0;border-radius:6px;cursor:pointer}button:disabled{opacity:.6}a{color:#1a73e8}#status{line-height:1.5}</style></head><body><main><h1>${title}</h1>${body}</main>${script?`<script nonce="${nonce}">${script}</script>`:''}</body></html>`);
-}
-
-const FORGOT_FORM='<form method="post" action="/employee/forgot-password"><label>Email<input type="email" name="email" autocomplete="email" required maxlength="254"></label><button>Send password reset email</button></form><p><a href="/employee/login">Back to sign in</a></p>';
-const RESET_FORM='<p id="status" role="status">Open a valid password setup or reset email link to continue.</p><form id="reset" hidden><label>New password<input type="password" id="password" required minlength="12" maxlength="72" autocomplete="new-password"></label><label>Confirm password<input type="password" id="confirm" required minlength="12" maxlength="72" autocomplete="new-password"></label><button>Set password</button></form><p><a href="/employee/forgot-password">Request a new link</a> · <a href="/employee/login">Sign in</a></p>';
 // Access token arrives in the URL fragment, never in a request URL. Keep it only in page memory,
 // remove the fragment immediately, and do not persist the refresh token or create an app session.
 const RESET_SCRIPT=`(()=>{
@@ -206,15 +198,15 @@ const RESET_SCRIPT=`(()=>{
 function mountRecoveryRoutes(app,express) {
     const form=express.urlencoded({extended:false,limit:'2kb'});
     const json=express.json({limit:'2kb'});
-    app.get('/employee/forgot-password',(req,res)=>employeeConfig()?recoveryPage(res,'Reset your password',FORGOT_FORM):res.sendStatus(404));
+    app.get('/employee/forgot-password',(req,res)=>employeeConfig()?sendAuthPage(res,'forgot'):res.sendStatus(404));
     app.post('/employee/forgot-password',form,async(req,res)=>{
         const cfg=employeeConfig();if(!cfg)return res.sendStatus(404);
         const email=String(req.body?.email||'').trim().toLowerCase();
         // Generic response for unknown addresses, throttle and provider errors prevents account enumeration.
-        const sent='<p>If this address is eligible, you will receive a password reset email. Check your inbox and spam folder. If no email arrives, wait before trying again.</p><p><a href="/employee/login">Back to sign in</a></p>';
+        const sent={title:'Check your email',description:'If the address is eligible, you will receive a password reset email.',body:'Check your inbox and spam folder.',actionHref:'/employee/login',actionLabel:'Back to sign in'};
         if(email.length>254||!/^\S+@\S+\.\S+$/.test(email))return res.status(400).type('text').send('Enter a valid email address.');
         try{
-            if(await countAttempt(sign('recovery-ip:'+String(req.ip||'unknown')))>3||await countAttempt(sign('recovery-email:'+email))>3)return recoveryPage(res,'Check your email',sent);
+            if(await countAttempt(sign('recovery-ip:'+String(req.ip||'unknown')))>3||await countAttempt(sign('recovery-email:'+email))>3)return sendAuthPage(res,'message',sent);
             const base=new URL(process.env.PUBLIC_BASE_URL||'');
             if(base.protocol!=='https:')return res.sendStatus(503);
             const redirect=new URL('/employee/set-password',base.origin);
@@ -223,9 +215,9 @@ function mountRecoveryRoutes(app,express) {
             const response=await fetch(url,{method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},body:JSON.stringify({email}),signal:AbortSignal.timeout(8000)});
             if(!response.ok)console.warn('[recovery] email request failed:',response.status);
         }catch(_){console.warn('[recovery] email request unavailable');}
-        return recoveryPage(res,'Check your email',sent);
+        return sendAuthPage(res,'message',sent);
     });
-    app.get('/employee/set-password',(req,res)=>employeeConfig()?recoveryPage(res,'Set your password',RESET_FORM,RESET_SCRIPT):res.sendStatus(404));
+    app.get('/employee/set-password',(req,res)=>employeeConfig()?sendAuthPage(res,'reset',{script:RESET_SCRIPT}):res.sendStatus(404));
     app.post('/employee/set-password',json,async(req,res)=>{
         const cfg=employeeConfig();if(!cfg)return res.sendStatus(404);
         const token=(req.get('authorization')||'').match(/^Bearer ([A-Za-z0-9._-]{1,8192})$/)?.[1];
@@ -248,9 +240,14 @@ function mountRecoveryRoutes(app,express) {
 
 function mountAuthRoutes(app, express) {
     mountRecoveryRoutes(app,express);
-    require('./onboarding').mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBucket});
+    onboarding.mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBucket});
     app.get('/healthz', (req, res) => res.json({ ok: true }));
-    app.get('/login', (req, res) => res.type('html').send(loginPage('')));
+    app.get('/login', (req, res) => {
+        const opts=authOptions();
+        if(opts.employeeEnabled&&req.query?.legacy!=='1')return sendAuthPage(res,'login',opts);
+        if(!opts.legacyEnabled)return res.sendStatus(404);
+        return sendAuthPage(res,'legacy',opts);
+    });
     app.post('/login', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
         const bucket=loginBucket(req.ip);
         try {
@@ -258,7 +255,7 @@ function mountAuthRoutes(app, express) {
             await pool.systemQuery("DELETE FROM rb_private.login_attempts WHERE reset_at < now()-interval '1 day'");
             if(await countAttempt(bucket)>5) {
                 await auditSecurityEvent('login_throttled');
-                return res.status(429).type('html').send(loginPage('Too many attempts. Try again in 15 minutes.'));
+                return sendAuthPage(res,'legacy',authOptions({status:429,error:'Too many attempts. Try again in 15 minutes.'}));
             }
             const expected=process.env.DASHBOARD_PASSWORD||'';
             if(expected && safeEqual(req.body.password||'',expected)) {
@@ -269,39 +266,43 @@ function mountAuthRoutes(app, express) {
                 return res.redirect('/');
             }
             await auditSecurityEvent('login_failure');
-            return res.status(401).type('html').send(loginPage('Incorrect password.'));
+            return sendAuthPage(res,'legacy',authOptions({status:401,error:'Incorrect password.'}));
         } catch(err) {
             console.error('[security] login protection unavailable:',err.code||'unknown');
-            return res.status(503).type('html').send(loginPage('Login temporarily unavailable. Try again shortly.'));
+            return sendAuthPage(res,'legacy',authOptions({status:503,error:'Login temporarily unavailable. Try again shortly.'}));
         }
     });
     // Disabled by default; requires explicit configuration and a verified membership.
     app.get('/employee/login',(req,res)=>{
         if(!employeeConfig())return res.sendStatus(404);
-        res.type('html').send('<!doctype html><html><meta charset="utf-8"><title>Employee login</title><body><h1>Relationship Brain employee login</h1><form method="post"><label>Email <input type="email" name="email" required autocomplete="username"></label><label>Password <input type="password" name="password" required autocomplete="current-password"></label><button>Sign in</button></form><p><a href="/employee/forgot-password">Forgot or set password?</a></p></body></html>');
+        return sendAuthPage(res,'login',authOptions({registered:req.query?.registered==='1'}));
     });
     app.post('/employee/login',express.urlencoded({extended:false,limit:'4kb'}),async(req,res)=>{
         const cfg=employeeConfig();
         if(!cfg)return res.sendStatus(404);
+        const email=typeof req.body?.email==='string'?req.body.email.trim().toLowerCase():'';
+        const password=typeof req.body?.password==='string'?req.body.password:'';
+        const failed=(status,error)=>sendAuthPage(res,'login',authOptions({status,error,email:email.length<=254?email:''}));
+        if(!email||email.length>254||!/^\S+@\S+\.\S+$/.test(email)||!password||password.length>128)return failed(400,'Enter a valid email address and password.');
         try {
-            if(await countAttempt(loginBucket(req.ip))>5)return res.sendStatus(429);
+            if(await countAttempt(loginBucket(req.ip))>5)return failed(429,'Too many attempts. Try again in 15 minutes.');
             const response=await fetch(cfg.base+'/auth/v1/token?grant_type=password',{
                 method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},
-                body:JSON.stringify({email:String(req.body.email||''),password:String(req.body.password||'')}),
+                body:JSON.stringify({email,password}),
                 signal:AbortSignal.timeout(6000)
             });
-            if(!response.ok)return res.status(401).type('html').send('Sign-in failed. <a href="/employee/login">Try again</a> or <a href="/employee/forgot-password">set/reset your password</a>.');
+            if(!response.ok)return failed(401,'Sign-in failed. Verify your email and password or reset your password.');
             const data=await response.json();
             const workspace=await verifiedMembership(data.access_token);
-            if(!workspace)return res.status(403).send('Workspace access is not enabled for this membership.');
+            if(!workspace)return failed(403,'Workspace access is not enabled. If you recently verified your email, finish company setup.');
             const ttl=Math.min(3600,Number(data.expires_in)||0)*1000;
-            if(ttl<=0)return res.sendStatus(401);
+            if(ttl<=0)return failed(401,'Sign-in failed. Try again.');
             await pool.systemQuery("DELETE FROM rb_private.login_attempts WHERE bucket=$1",[loginBucket(req.ip)]);
             await auditSecurityEvent('login_success');
             res.append('Set-Cookie',cookieString(COOKIE,'',0));
             res.append('Set-Cookie',cookieString(EMPLOYEE_COOKIE,data.access_token,ttl));
             res.redirect('/');
-        } catch(err){console.error('[security] employee login unavailable:',err.code||'unknown');res.status(503).send('Sign-in unavailable.');}
+        } catch(err){console.error('[security] employee login unavailable:',err.code||'unknown');return failed(503,'Sign-in temporarily unavailable.');}
     });
     app.post('/logout', async (req, res) => {
         if(hasSession(req)) await auditSecurityEvent('logout');

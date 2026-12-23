@@ -29,7 +29,7 @@ const CONFIRM_SCRIPT=`(()=>{
     history.replaceState(null,'',location.pathname);
     const status=document.getElementById('status');
     if(!token||!['signup','email'].includes(type)||!(/^[A-Za-z0-9._-]{1,8192}$/).test(token)){
-        token=null;status.textContent='This verification link is invalid or expired. Return to company setup or request a new email.';return;
+        token=null;status.textContent='This verification link is invalid or expired. Use the original verification email, or contact your administrator.';return;
     }
     status.textContent='Verifying your email and preparing your company workspace…';
     (async()=>{
@@ -40,7 +40,7 @@ const CONFIRM_SCRIPT=`(()=>{
             if(result?.ok!==true)throw Error('Workspace setup not confirmed');
             status.textContent='Verification complete. You can sign in.';
             location.replace('/employee/login?registered=1');
-        }catch(_){status.textContent='Could not complete verification. Return to company setup or try a new email verification link.';}
+        }catch(_){status.textContent='Could not complete verification. Use the original verification email, or contact your administrator.';}
         finally{token=null;}
     })();
 })();`;
@@ -81,18 +81,18 @@ const getPage=(page,options)=>{
         case 'verify':
             return {title:'Check your email',description:'Email verification is required before your workspace can be activated.',body:`
             <div class="notice"><p>If your email is eligible, open the verification link in your inbox to finish setting up your company.</p></div>
-            <p class="detail">If no email arrives, check your spam folder and wait before trying registration again. If email verification is unavailable, contact your Relationship Brain administrator.</p>
-            ${action('Continue company setup','/onboard')}<p class="footnote"><a class="text-link" href="/register">Try registration again</a> · ${signInLink}</p>`};
+            <p class="detail">If no email arrives, check your spam folder. If email verification is unavailable, contact your Relationship Brain administrator.</p>
+            ${action('Continue company setup','/onboard')}<p class="footnote">${signInLink}</p>`};
         case 'onboard':
             return {title:'Finish company setup',description:'Already verified your email? Sign in with your verified account to finish creating your company.',body:`
             <form method="post" action="/onboard">${company}${email}${current}<button class="action" type="submit">Finish setup</button></form>
             <p class="footnote">Joining another company? Open the secure invitation link from its owner.</p>
-            <p class="footnote">${signInLink} · <a class="text-link" href="/register">Create an account</a></p>`};
+            <p class="footnote">${signInLink}${o.registrationEnabled?` · <a class="text-link" href="/register">Create an account</a>`:''}</p>`};
         case 'confirm':
             return {title:'Verifying your email',description:'We are checking your verification link before activating your workspace.',body:`
             <div class="notice"><p id="status" role="status" aria-live="polite">Open a valid verification link to continue.</p></div>
             <noscript><p class="detail">Enable JavaScript to verify the link, or finish setup with your verified email and password.</p></noscript>
-            ${action('Continue company setup','/onboard')}<p class="footnote"><a class="text-link" href="/register">Request verification again</a> · ${signInLink}</p>`,script:CONFIRM_SCRIPT};
+            ${action('Continue company setup','/onboard')}<p class="footnote">${signInLink}</p>`,script:CONFIRM_SCRIPT};
         case 'forgot':
             return {title:'Reset your password',description:'Enter the email address associated with your workspace account.',body:`
             <form method="post" action="/employee/forgot-password">${email}<button class="action" type="submit">Send password reset email</button></form>

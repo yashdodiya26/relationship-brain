@@ -1,9 +1,22 @@
 const crypto=require('node:crypto');
 const pool=require('../db/pool');
-const {manualEnabled,invitationMaterial,mountManualInviteRoutes}=require('./manualInvites');
+const {manualEnabled,invitationMaterial,mountManualInviteRoutes,canonicalOrigin}=require('./manualInvites');
+const {sendAuthPage}=require('./authPages');
 const emailOf=value=>String(value||'').trim().toLowerCase();
 const validEmail=email=>email.length<=254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 const enabled=()=>process.env.WORKSPACE_ONBOARDING_ENABLED==='true';
+const registrationEnabled=()=>enabled()&&process.env.WORKSPACE_REGISTRATION_ENABLED==='true'&&!!canonicalOrigin(process.env.PUBLIC_BASE_URL);
+
+async function verifiedUser(cfg,token) {
+    if(typeof token!=='string'||!token||token.length>8192)return null;
+    const response=await fetch(cfg.base+'/auth/v1/user',{
+        headers:{apikey:cfg.key,Authorization:'Bearer '+token},signal:AbortSignal.timeout(8000)
+    });
+    if(!response.ok)return null;
+    const user=await response.json();
+    if(!user.id||!user.email_confirmed_at||!validEmail(emailOf(user.email)))return null;
+    return user;
+}
 
 async function verifiedIdentity(cfg,email,password) {
     const tokenResponse=await fetch(cfg.base+'/auth/v1/token?grant_type=password',{
@@ -12,13 +25,8 @@ async function verifiedIdentity(cfg,email,password) {
     });
     if(!tokenResponse.ok)return null;
     const token=await tokenResponse.json();
-    if(!token.access_token)return null;
-    const userResponse=await fetch(cfg.base+'/auth/v1/user',{
-        headers:{apikey:cfg.key,Authorization:'Bearer '+token.access_token},signal:AbortSignal.timeout(8000)
-    });
-    if(!userResponse.ok)return null;
-    const user=await userResponse.json();
-    if(!user.id||!user.email_confirmed_at||emailOf(user.email)!==email)return null;
+    const user=await verifiedUser(cfg,token.access_token);
+    if(!user||emailOf(user.email)!==email)return null;
     return {issuer:cfg.issuer,subject:user.id,email};
 }
 
@@ -37,46 +45,67 @@ async function enroll(identity,company,inviteCode) {
         return {created:true};
     });
 }
-const page=(title,body)=>'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+title+'</title><style>body{font:16px system-ui;background:#f4f5f7;margin:0;min-height:100vh;display:grid;place-items:center}main{background:white;padding:30px;border-radius:12px;width:min(380px,85vw)}label{display:block;margin:12px 0}input,button{box-sizing:border-box;width:100%;padding:10px;font:inherit}button{background:#1a73e8;color:white;border:0;border-radius:6px}a{color:#1a73e8}</style><main><h1>'+title+'</h1>'+body+'</main></html>';
-const fields='<label>Email<input type="email" name="email" autocomplete="username" required></label><label>Password<input type="password" name="password" autocomplete="current-password" minlength="10" required></label>';
-
 function mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBucket}) {
     mountManualInviteRoutes(app,express,{pool,employeeConfig,verifiedIdentity,countAttempt,loginBucket});
     const config=()=>enabled()?employeeConfig():null;
     const form=express.urlencoded({extended:false,limit:'5kb'});
-    app.get('/register',(req,res)=>config()?res.type('html').send(page('Create an account','<form method="post">'+fields+'<button>Create account</button></form><p>Verify your email, then create your company.</p><a href="/onboard">Already verified?</a>')):res.sendStatus(404));
+    const json=express.json({limit:'2kb'});
+    app.get('/register',(req,res)=>config()&&registrationEnabled()?sendAuthPage(res,'register'):res.sendStatus(404));
     app.post('/register',form,async(req,res)=>{
-        const cfg=config();if(!cfg)return res.sendStatus(404);
-        const email=emailOf(req.body.email),password=String(req.body.password||'');
-        if(!validEmail(email)||password.length<10||password.length>128)return res.status(400).send('Invalid email or password.');
+        const cfg=config();if(!cfg||!registrationEnabled())return res.sendStatus(404);
+        const email=emailOf(req.body?.email),company=String(req.body?.company||'').trim();
+        const password=typeof req.body?.password==='string'?req.body.password:'';
+        const failed=(status,error)=>sendAuthPage(res,'register',{status,error,email:email.length<=254?email:'',company:company.length<=120?company:''});
+        if(!validEmail(email)||!company||company.length>120||password.length<12||Buffer.byteLength(password,'utf8')>72)return failed(400,'Enter a company name, valid email and password meeting the requirements.');
         try {
-            if(await countAttempt(loginBucket(req.ip))>5)return res.sendStatus(429);
+            if(await countAttempt(loginBucket('register-ip:'+req.ip))>5||await countAttempt(loginBucket('register-email:'+email))>3)return failed(429,'Too many attempts. Please wait before trying again.');
             const url=new URL(cfg.base+'/auth/v1/signup');
-            const publicBase=String(process.env.PUBLIC_BASE_URL||'').replace(/\/+$/,'');
-            if(!publicBase.startsWith('https://'))return res.sendStatus(503);
-            url.searchParams.set('redirect_to',publicBase+'/onboard');
-            const response=await fetch(url,{method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},body:JSON.stringify({email,password}),signal:AbortSignal.timeout(8000)});
-            if(!response.ok)return res.status(400).send('Registration unavailable. Check your details or sign in.');
-            return res.type('html').send(page('Verify your email','<p>Check your inbox for the verification email. After verification, continue to company setup.</p><a href="/onboard">Continue</a>'));
-        }catch(err){console.error('[onboarding] signup unavailable:',err.code||'unknown');return res.sendStatus(503);}
+            url.searchParams.set('redirect_to',canonicalOrigin(process.env.PUBLIC_BASE_URL)+'/onboard/confirm');
+            const response=await fetch(url,{method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},body:JSON.stringify({email,password,data:{rb_company_name:company}}),signal:AbortSignal.timeout(8000)});
+            if(!response.ok)return failed(400,'Registration unavailable. Check your details or contact the administrator.');
+            const result=await response.json();
+            // A signup that immediately issues a session signals misconfigured provider-side email confirmation.
+            if(result?.access_token||result?.session||result?.user?.email_confirmed_at||result?.email_confirmed_at){
+                console.warn('[onboarding] provider email confirmation must be required');
+                return failed(503,'Registration unavailable. Contact the administrator.');
+            }
+            return sendAuthPage(res,'verify');
+        }catch(err){console.error('[onboarding] signup unavailable:',err.code||'unknown');return failed(503,'Registration temporarily unavailable.');}
     });
-    app.get('/onboard',(req,res)=>config()?res.type('html').send(page('Create a company','<form method="post">'+fields+'<label>Company name<input name="company" maxlength="120" required></label><button>Continue</button></form><p>Joining another company? Open the secure invitation link from its owner.</p>')):res.sendStatus(404));
+    app.get('/onboard/confirm',(req,res)=>config()&&registrationEnabled()?sendAuthPage(res,'confirm'):res.sendStatus(404));
+    app.post('/onboard/confirm',json,async(req,res)=>{
+        const cfg=config();if(!cfg||!registrationEnabled())return res.sendStatus(404);
+        const token=(req.get('authorization')||'').match(/^Bearer ([A-Za-z0-9._-]{1,8192})$/)?.[1];
+        if(!token)return res.sendStatus(401);
+        try {
+            if(await countAttempt(loginBucket('confirm-ip:'+req.ip))>5)return res.sendStatus(429);
+            const user=await verifiedUser(cfg,token);
+            if(!user)return res.sendStatus(403);
+            const company=typeof user.user_metadata?.rb_company_name==='string'?user.user_metadata.rb_company_name.trim():'';
+            if(!company||company.length>120)return res.sendStatus(400);
+            // The authenticated user may choose their own new company name only.
+            // enroll() is idempotent and cannot change an existing membership or redeem invitation codes.
+            await enroll({issuer:cfg.issuer,subject:user.id,email:emailOf(user.email)},company,'');
+            return res.json({ok:true});
+        }catch(err){console.error('[onboarding] verification unavailable:',err.code||'unknown');return res.sendStatus(503);}
+    });
+    app.get('/onboard',(req,res)=>config()?sendAuthPage(res,'onboard',{registrationEnabled:registrationEnabled()}):res.sendStatus(404));
     app.post('/onboard',form,async(req,res)=>{
         const cfg=config();if(!cfg)return res.sendStatus(404);
-        const email=emailOf(req.body.email),password=String(req.body.password||''),company=String(req.body.company||'').trim(),invite=String(req.body.invite||'').trim();
-        if(invite)return res.status(410).send('Invitation codes are retired. Ask your workspace owner for a secure invitation link.');
-        if(!validEmail(email)||password.length<1||password.length>128||!company||company.length>120)return res.status(400).send('Invalid company details.');
+        const email=emailOf(req.body?.email),password=String(req.body?.password||''),company=String(req.body?.company||'').trim(),invite=String(req.body?.invite||'').trim();
+        const failed=(status,error)=>sendAuthPage(res,'onboard',{status,error,email:email.length<=254?email:'',company:company.length<=120?company:'',registrationEnabled:registrationEnabled()});
+        if(invite)return failed(410,'Invitation codes are retired. Ask your workspace owner for a secure invitation link.');
+        if(!validEmail(email)||password.length<1||password.length>128||!company||company.length>120)return failed(400,'Invalid company details.');
         try {
-            if(await countAttempt(loginBucket(req.ip))>5)return res.sendStatus(429);
+            if(await countAttempt(loginBucket('setup-ip:'+req.ip))>5)return failed(429,'Too many attempts. Try again in 15 minutes.');
             const identity=await verifiedIdentity(cfg,email,password);
-            if(!identity)return res.status(401).send('Verified email and correct password required.');
+            if(!identity)return failed(401,'Verified email and correct password required.');
             const result=await enroll(identity,company,invite);
-            if(result.invalidInvite)return res.status(403).send('Invitation invalid, expired or already used.');
-            return res.redirect('/employee/login');
-        }catch(err){console.error('[onboarding] enrollment unavailable:',err.code||'unknown');return res.status(503).send('Company setup not available yet.');}
+            if(result.invalidInvite)return failed(403,'Invitation invalid, expired or already used.');
+            return res.redirect('/employee/login?registered=1');
+        }catch(err){console.error('[onboarding] enrollment unavailable:',err.code||'unknown');return failed(503,'Company setup not available yet.');}
     });
 }
-
 
 const teamEnabled=()=>process.env.EMPLOYEE_AUTH_ENABLED==='true';
 const ownerOnly=(req,res,next)=>{
@@ -145,4 +174,4 @@ function mountInviteRoutes(app) {
     // older clients. Never mint raw legacy codes or bypass manual invite flags.
     app.post('/api/workspace/invitations',(req,res)=>res.status(410).json({error:'Invitation codes are retired. Use secure links from Team management.'}));
 }
-module.exports={mountOnboardingRoutes,mountInviteRoutes,verifiedIdentity,enroll};
+module.exports={mountOnboardingRoutes,mountInviteRoutes,verifiedIdentity,enroll,registrationEnabled};

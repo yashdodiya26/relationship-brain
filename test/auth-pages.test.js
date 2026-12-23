@@ -89,3 +89,9 @@ test('password recovery page preserves required script targets',()=>{
  const form=renderAuthPage('reset',{script:'console.log("recovery");'});
  assert.match(form,/id="reset" hidden/);assert.match(form,/id="password"/);assert.match(form,/id="confirm"/);assert.match(form,/id="status"/);
 });
+test('pending verification pages offer no resend or request-again control',()=>{
+ for(const page of ['verify','confirm']){
+  const html=renderAuthPage(page);
+  assert.doesNotMatch(html,/href="\/register"|\bresend\b|request verification again/i);
+ }
+});

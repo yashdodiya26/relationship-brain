@@ -75,6 +75,54 @@ test('employee login feature rejects malformed provider origin before exposing a
         process.env.SUPABASE_URL='https://provider.example.test/path';res=response();
         handlers['GET /employee/login']({},res);assert.equal(res.code,404);
         process.env.SUPABASE_URL='https://provider.example.test';res=response();
-        handlers['GET /employee/login']({},res);assert.equal(res.code,200);assert.match(res.body,/employee login/);
+        handlers['GET /employee/login']({},res);assert.equal(res.code,200);assert.match(res.body,/action="\/employee\/login"/);
     });
+});
+
+test('public signup and verification callback remain disabled until explicit sender-ready registration flag',async()=>{
+ await env({WORKSPACE_ONBOARDING_ENABLED:'true',WORKSPACE_REGISTRATION_ENABLED:'false',PUBLIC_BASE_URL:'https://app.example.test'},async()=>{
+  const {app,handlers,express}=router();
+  onboarding.mountOnboardingRoutes(app,express,{employeeConfig:()=>({base:'https://auth.example.test',key:'pub',issuer:'issuer'}),countAttempt:async()=>1,loginBucket:()=>''});
+  for(const route of ['GET /register','POST /register','GET /onboard/confirm','POST /onboard/confirm']){
+   const res=response();await handlers[route]({},res);assert.equal(res.code,404,route);
+  }
+  const setup=response();handlers['GET /onboard']({},setup);assert.equal(setup.code,200);assert.doesNotMatch(setup.body,/href="\/register"/);
+ });
+});
+test('signup submits well-formed company metadata and callback but never issues a workspace session',async()=>{
+ await env({WORKSPACE_ONBOARDING_ENABLED:'true',WORKSPACE_REGISTRATION_ENABLED:'true',PUBLIC_BASE_URL:'https://app.example.test'},async()=>{
+  const {app,handlers,express}=router();
+  onboarding.mountOnboardingRoutes(app,express,{employeeConfig:()=>({base:'https://auth.example.test',key:'pub',issuer:'issuer'}),countAttempt:async()=>1,loginBucket:()=>''});
+  const before=global.fetch;
+  try{
+   const events=[];
+   global.fetch=async(url,options)=>{events.push({url:String(url),body:JSON.parse(options.body)});return {ok:true,json:async()=>({id:'user'})}};
+   transactionCount=0;
+   const req={ip:'test',body:{email:' Person@Example.test ',company:'Example Ltd',password:'sufficiently-long-password'}};
+   const res=response();await handlers['POST /register'](req,res);
+   assert.equal(res.code,200);assert.equal(transactionCount,0);
+   assert.equal(new URL(events[0].url).searchParams.get('redirect_to'),'https://app.example.test/onboard/confirm');
+   assert.deepEqual(events[0].body.data,{rb_company_name:'Example Ltd'});
+   assert.equal(events[0].body.email,'person@example.test');
+   assert.doesNotMatch(res.body,/sufficiently-long-password|href="\/register"/);
+   global.fetch=async()=>({ok:true,json:async()=>({access_token:'unexpected'})});
+   const automatic=response();await handlers['POST /register'](req,automatic);assert.equal(automatic.code,503);assert.equal(transactionCount,0);
+  }finally{global.fetch=before;}
+ });
+});
+test('verification activates only a provider-confirmed identity with company metadata',async()=>{
+ await env({WORKSPACE_ONBOARDING_ENABLED:'true',WORKSPACE_REGISTRATION_ENABLED:'true',PUBLIC_BASE_URL:'https://app.example.test'},async()=>{
+  const {app,handlers,express}=router();
+  onboarding.mountOnboardingRoutes(app,express,{employeeConfig:()=>({base:'https://auth.example.test',key:'pub',issuer:'issuer'}),countAttempt:async()=>1,loginBucket:()=>''});
+  transactionCount=0;
+  const req={get:()=> 'Bearer valid.token',ip:'test'};
+  const before=global.fetch;
+  try{
+   global.fetch=async()=>({ok:true,json:async()=>({id:'user',email:'person@example.test',user_metadata:{rb_company_name:'Example Ltd'}})});
+   const res=response();await handlers['POST /onboard/confirm'](req,res);assert.equal(res.code,403);assert.equal(transactionCount,0);
+   global.fetch=async(url,options)=>{assert.equal(url,'https://auth.example.test/auth/v1/user');assert.equal(options.headers.Authorization,'Bearer valid.token');return {ok:true,json:async()=>({id:'user',email:'person@example.test',email_confirmed_at:'2026-01-01',user_metadata:{rb_company_name:'Example Ltd'}})}};
+   const ok=response();await handlers['POST /onboard/confirm'](req,ok);assert.equal(ok.code,200);assert.deepEqual(ok.body,{ok:true});assert.equal(transactionCount,1);
+   assert.deepEqual(calls.at(-1).params,['organization-created','issuer','user','owner']);
+  }finally{global.fetch=before;}
+ });
 });
