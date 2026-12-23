@@ -3,9 +3,8 @@ const express = require('express');
 const crypto = require('crypto');
 const { google } = require('googleapis');
 const pool = require('../db/pool');
-const { encrypt } = require('../security/crypto');
+const { encrypt, decrypt } = require('../security/crypto');
 const { sign, safeEqual, parseCookies, cookieString, auditSecurityEvent } = require('../security/auth');
-const { getRefreshToken } = require('../gmail/accounts');
 const {consumeZohoMcpResult,availableZohoMcpRegions,availableZohoMcpPersistenceRegions,listZohoMcpGrants}=require('./zoho-mcp');
 const {encodeDiagnostic,decodeDiagnostic}=require('../zoho/mcpDiagnostic');
 
@@ -20,7 +19,7 @@ const MESSAGES = {
     norefresh: 'Google did not provide ongoing access. Reconnect Gmail and approve read-only access.',
     state: 'The connection session expired or could not be verified. Start again.',
     error: 'Gmail could not be connected. Please try again.',
-    removed: 'The mailbox was disconnected.',
+    removed: 'The Gmail mailbox was disconnected. Its imported emails are hidden from your dashboard.',
 };
 
 const REGION_LABELS=Object.freeze({IN:'India',US:'United States'});
@@ -113,7 +112,7 @@ function createConnectRouter() {
                 <div class="sync-date"><span class="mobile-label">Last sync</span>${esc(dateLabel(a.last_sync_at))}</div>
                 <div class="account-actions">${a.status !== 'active' ? '<a class="button small" href="/connect/google">Reconnect</a>' : ''}
                 <details class="account-menu"><summary class="button small">Manage <span aria-hidden="true">⌄</span></summary><div class="menu-body"><a class="menu-link" href="/connect/google">Reconnect with Google</a>
-                <form method="post" action="/connect/disconnect/${Number(a.id)}" onsubmit="return confirm('Disconnect this Gmail mailbox? New emails will stop syncing.');"><button class="menu-link danger" type="submit">Disconnect mailbox</button></form></div></details></div>
+                <form method="post" action="/connect/disconnect/${Number(a.id)}" onsubmit="return confirm('Disconnect this Gmail mailbox? Its imported emails will be hidden and new mail will stop syncing. Your original emails remain in Gmail.');"><button class="menu-link danger" type="submit">Disconnect mailbox</button></form></div></details></div>
             </article>`).join('') : '<div class="empty"><strong>No connected mailboxes</strong><p>Connect your first Gmail account to import email conversations.</p><a class="button primary" href="/connect/google">Connect Gmail</a></div>';
         const role = String(req.workspace?.role || 'admin');
         res.status(rows ? 200 : 500).type('html').send(`<!doctype html>
@@ -204,14 +203,25 @@ ${persistencePanel}
     });
 
     router.post('/connect/disconnect/:id', async (req, res) => {
-        const id = parseInt(req.params.id, 10);
+        const rawId = req.params.id;
+        if (typeof rawId !== 'string' || !/^[1-9][0-9]*$/.test(rawId)) return res.sendStatus(400);
+        const id = Number(rawId);
+        if (!Number.isSafeInteger(id) || id > 2147483647) return res.sendStatus(400);
         try {
-            const token = await getRefreshToken(id);
-            await oauthClient().revokeToken(token).catch(() => {}); // best effort: revoke at Google too
-        } catch (_) { /* already gone or undecryptable */ }
-        const removed = await pool.query(`DELETE FROM email_accounts WHERE id = $1`, [id]);
-        if (removed.rowCount) await auditSecurityEvent('gmail_disconnected');
-        res.redirect('/connect?m=removed');
+            // Delete only this workspace's Gmail account; message rows remain
+            // but their mailbox link is cleared atomically by the FK.
+            const removed = await pool.query(
+                `DELETE FROM email_accounts WHERE id = $1 AND provider = 'gmail' RETURNING refresh_token_enc`, [id]);
+            if (!removed.rowCount) return res.sendStatus(404);
+            try {
+                const token = decrypt(removed.rows[0].refresh_token_enc);
+                await oauthClient().revokeToken(token); // best effort, never deletes Gmail mail
+            } catch (_) { /* local unlink already committed */ }
+            await auditSecurityEvent('gmail_disconnected');
+            return res.redirect('/connect?m=removed');
+        } catch (_) {
+            return res.redirect('/connect?m=error');
+        }
     });
 
     return router;
