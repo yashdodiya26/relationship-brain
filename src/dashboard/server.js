@@ -8,6 +8,7 @@ const { getAuthClientForAccount } = require('../gmail/accounts');
 const { fetchGmailAttachment } = require('../gmail/fetchMessages');
 const { securityHeaders, requireAuth, mountAuthRoutes, secret, safeEqual, requireSameOriginForWrites } = require('../security/auth');
 const { createConnectRouter } = require('../routes/connect');
+const { visibleMessage, visibleSource, visibleClient } = require('./mailVisibility');
 
 // Fail closed: refuse to start without login configured.
 if (!process.env.DASHBOARD_PASSWORD || process.env.DASHBOARD_PASSWORD.length < 10) {
@@ -102,17 +103,17 @@ app.get('/api/gmail/status', async (req,res) => {
 app.get('/api/gmail/threads', async (req,res) => {
     try {
         const {rows}=await pool.query(
-            "SELECT email_account_id, COALESCE(gmail_thread_id,'legacy:'||id::text) AS thread_id, (array_agg(subject ORDER BY message_ts DESC NULLS LAST,id DESC))[1] AS subject, (array_agg(sender_email ORDER BY message_ts DESC NULLS LAST,id DESC))[1] AS sender_email, MAX(message_ts) AS last_time, count(*)::int AS total_msgs FROM messages WHERE channel='gmail' GROUP BY email_account_id,COALESCE(gmail_thread_id,'legacy:'||id::text) ORDER BY last_time DESC NULLS LAST LIMIT 200");
+            `SELECT email_account_id, COALESCE(gmail_thread_id,'legacy:'||id::text) AS thread_id, (array_agg(subject ORDER BY message_ts DESC NULLS LAST,id DESC))[1] AS subject, (array_agg(sender_email ORDER BY message_ts DESC NULLS LAST,id DESC))[1] AS sender_email, MAX(message_ts) AS last_time, count(*)::int AS total_msgs FROM messages m WHERE channel='gmail' AND ${visibleMessage('m')} GROUP BY email_account_id,COALESCE(gmail_thread_id,'legacy:'||id::text) ORDER BY last_time DESC NULLS LAST LIMIT 200`);
         res.json(rows);
     } catch (_) {res.status(500).json({error:'Could not load Gmail threads'});}
 });
 
 app.get('/api/gmail/threads/:thread', async (req,res) => {
-    const account = req.query.account === 'legacy' ? null : Number(req.query.account);
-    if(account!==null && (!Number.isSafeInteger(account)||account<=0)) return res.status(400).json({error:'Invalid mailbox'});
+    const account = Number(req.query.account);
+    if(!Number.isSafeInteger(account)||account<=0||account>2147483647) return res.status(400).json({error:'Invalid mailbox'});
     try {
         const {rows}=await pool.query(
-            "SELECT id,subject,sender_email,direction,raw_text,html_body,message_ts,gmail_metadata FROM messages WHERE channel='gmail' AND email_account_id IS NOT DISTINCT FROM $1::integer AND COALESCE(gmail_thread_id,'legacy:'||id::text)=$2 ORDER BY message_ts ASC NULLS LAST,id ASC",
+            `SELECT id,subject,sender_email,direction,raw_text,html_body,message_ts,gmail_metadata FROM messages m WHERE channel='gmail' AND email_account_id = $1::integer AND ${visibleMessage('m')} AND COALESCE(gmail_thread_id,'legacy:'||id::text)=$2 ORDER BY message_ts ASC NULLS LAST,id ASC`,
             [account,req.params.thread]);
         res.json(rows.map(row=>({...row,gmail_metadata:row.gmail_metadata?{...row.gmail_metadata,attachments:(row.gmail_metadata.attachments||[]).map(({filename,size,mimeType})=>({filename,size,mimeType}))}:null})));
     } catch (_) {res.status(500).json({error:'Could not load Gmail thread'});}
@@ -122,7 +123,7 @@ app.get('/api/gmail/messages/:id/attachments/:index', async (req,res) => {
     const id=Number(req.params.id), index=Number(req.params.index);
     if(!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(index)||index<0) return res.sendStatus(400);
     try {
-        const {rows}=await pool.query("SELECT m.external_id,m.email_account_id,m.gmail_metadata FROM messages m JOIN email_accounts a ON a.id=m.email_account_id WHERE m.id=$1 AND m.channel='gmail' AND a.status='active'",[id]);
+        const {rows}=await pool.query("SELECT m.external_id,m.email_account_id,m.gmail_metadata FROM messages m JOIN email_accounts a ON a.id=m.email_account_id AND a.organization_id=m.organization_id WHERE m.id=$1 AND m.channel='gmail' AND a.provider='gmail' AND a.status='active'",[id]);
         const msg=rows[0], attachment=msg?.gmail_metadata?.attachments?.[index];
         if(!attachment) return res.sendStatus(404);
         const limit=3*1024*1024;
@@ -150,11 +151,11 @@ app.post('/api/audit', (req, res) => {
 app.get('/api/summary', async (req, res) => {
     try {
         const [pending, overdue, meetings, clients, messages] = await Promise.all([
-            pool.query(`SELECT COUNT(*)::int AS count FROM tasks WHERE status <> 'done'`),
-            pool.query(`SELECT COUNT(*)::int AS count FROM tasks WHERE status = 'overdue'`),
-            pool.query(`SELECT COUNT(*)::int AS count FROM meetings WHERE meeting_datetime >= NOW()`),
-            pool.query(`SELECT COUNT(*)::int AS count FROM clients`),
-            pool.query(`SELECT COUNT(*)::int AS count FROM messages`),
+            pool.query(`SELECT COUNT(*)::int AS count FROM tasks t WHERE status <> 'done' AND ${visibleSource('t')}`),
+            pool.query(`SELECT COUNT(*)::int AS count FROM tasks t WHERE status = 'overdue' AND ${visibleSource('t')}`),
+            pool.query(`SELECT COUNT(*)::int AS count FROM meetings m WHERE meeting_datetime >= NOW() AND ${visibleSource('m')}`),
+            pool.query(`SELECT COUNT(*)::int AS count FROM clients c WHERE ${visibleClient('c')}`),
+            pool.query(`SELECT COUNT(*)::int AS count FROM messages m WHERE ${visibleMessage('m')}`),
         ]);
         res.json({
             pending: pending.rows[0].count,
@@ -179,7 +180,7 @@ app.get('/api/tasks', async (req, res) => {
             SELECT t.*, c.name AS client_name
             FROM tasks t
             LEFT JOIN clients c ON c.id = t.client_id
-            WHERE t.status <> 'done'
+            WHERE t.status <> 'done' AND ${visibleSource('t')}
             ORDER BY t.due_date NULLS LAST;
         `);
         res.json(result.rows);
@@ -198,7 +199,7 @@ app.get('/api/meetings', async (req, res) => {
             SELECT m.*, c.name AS client_name, c.email AS client_email, m.meeting_datetime AS ist_meeting_time
             FROM meetings m
             LEFT JOIN clients c ON c.id = m.client_id
-            WHERE m.meeting_datetime >= NOW() - interval '1 day'
+            WHERE m.meeting_datetime >= NOW() - interval '1 day' AND ${visibleSource('m')}
             ORDER BY m.meeting_datetime ASC;
         `);
         res.json(result.rows);
@@ -217,9 +218,10 @@ app.get('/api/clients', async (req, res) => {
             SELECT c.id, c.name, c.email, c.phone, c.tags, c.created_at,
                    MAX(m.message_ts) AS last_contact,
                    COUNT(m.id)::int AS message_count,
-                   (SELECT COUNT(*) FROM tasks t WHERE t.client_id = c.id AND t.status <> 'done')::int AS open_tasks
+                   (SELECT COUNT(*) FROM tasks t WHERE t.client_id = c.id AND t.organization_id = c.organization_id AND t.status <> 'done' AND ${visibleSource('t')})::int AS open_tasks
             FROM clients c
-            LEFT JOIN messages m ON m.client_id = c.id
+            LEFT JOIN messages m ON m.client_id = c.id AND m.organization_id = c.organization_id AND ${visibleMessage('m')}
+            WHERE ${visibleClient('c')}
             GROUP BY c.id, c.name, c.email, c.phone, c.tags, c.created_at
             ORDER BY last_contact DESC NULLS LAST;
         `);
@@ -239,7 +241,7 @@ app.get('/api/messages', async (req, res) => {
             SELECT m.id, m.sender_email, m.subject, m.raw_text, m.message_ts, m.client_id, COALESCE(c.name, m.subject) as client_name
             FROM messages m
             LEFT JOIN clients c ON m.client_id = c.id
-            WHERE COALESCE(m.sender_email, '') NOT LIKE '%status@broadcast%'
+            WHERE ${visibleMessage('m')} AND COALESCE(m.sender_email, '') NOT LIKE '%status@broadcast%'
             ORDER BY m.message_ts DESC
             LIMIT 50;
         `);
@@ -273,7 +275,7 @@ app.get('/api/conversations', async (req, res) => {
                 COUNT(m.*)::int AS total_msgs
             FROM messages m
             LEFT JOIN clients c ON m.client_id = c.id
-            WHERE 1=1
+            WHERE ${visibleMessage('m')}
         `;
         const params = [];
         if (channel) {
@@ -311,6 +313,7 @@ app.get('/api/conversations/:sender', async (req, res) => {
             `SELECT m.* FROM messages m
              LEFT JOIN clients c ON m.client_id = c.id
              WHERE (m.sender_email = $1 OR c.name = $1 OR m.subject = $1 OR ('Contact (' || SPLIT_PART(m.sender_email, '@', 1) || ')') = $1)
+               AND ${visibleMessage('m')}
                AND ($2::text IS NULL OR m.channel=$2)
                AND (
                    m.channel != 'whatsapp' OR (

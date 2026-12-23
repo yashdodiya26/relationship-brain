@@ -10,7 +10,7 @@ async function listActiveAccounts() {
 }
 
 async function getRefreshToken(accountId) {
-    const res = await pool.query(`SELECT refresh_token_enc FROM email_accounts WHERE id = $1`, [accountId]);
+    const res = await pool.query(`SELECT refresh_token_enc FROM email_accounts WHERE id = $1 AND provider = 'gmail'`, [accountId]);
     if (!res.rows[0]) throw new Error(`Email account ${accountId} not found`);
     return decrypt(res.rows[0].refresh_token_enc);
 }
