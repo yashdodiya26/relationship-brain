@@ -56,7 +56,7 @@ require('../routes/whatsappChatImport').mountChatImport(app,pool);
 app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy,memoryEnabled:process.env.BUSINESS_MEMORY_ENABLED==='true',whatsappImportEnabled:process.env.WHATSAPP_CHAT_IMPORT_ENABLED==='true'}));
 require('../security/onboarding').mountInviteRoutes(app);
 app.use((req,res,next)=>{
-    const restricted=req.path.startsWith('/connect')||req.path==='/oauth2callback'||req.path==='/oauth2callback/zoho'||req.path==='/api/zoho/sync'||req.path==='/api/sync/gmail';
+    const restricted=req.path.startsWith('/connect')||req.path==='/oauth2callback'||req.path==='/oauth2callback/zoho'||req.path.startsWith('/api/zoho/')||req.path==='/api/sync/zoho'||req.path==='/api/sync/gmail';
     if(restricted&&!['owner','admin'].includes(req.workspace?.role))return res.status(403).json({error:'Workspace administrator required'});
     next();
 });
@@ -92,6 +92,8 @@ app.post('/api/sync/gmail', async (req, res) => {
     }
 });
 
+require('../routes/zohoConnect').mountZohoConnect(app,pool);
+require('../routes/zohoSync').mountZohoSync(app,pool);
 app.use(createConnectRouter());
 app.use((req,res,next)=>{
     if(['/command-center.html','/customer.html','/inbox.html'].includes(req.path) && !['owner','admin'].includes(req.workspace?.role)) return res.sendStatus(403);

@@ -10,7 +10,7 @@ async function listActiveAccounts() {
 }
 
 async function getRefreshToken(accountId) {
-    const res = await pool.query(`SELECT refresh_token_enc FROM email_accounts WHERE id = $1`, [accountId]);
+    const res = await pool.query(`SELECT refresh_token_enc FROM email_accounts WHERE id = $1 AND provider = 'gmail'`, [accountId]);
     if (!res.rows[0]) throw new Error(`Email account ${accountId} not found`);
     return decrypt(res.rows[0].refresh_token_enc);
 }
@@ -22,11 +22,11 @@ async function getAuthClientForAccount(accountId) {
 }
 
 async function markNeedsReconnect(accountId) {
-    await pool.query(`UPDATE email_accounts SET status = 'needs_reconnect' WHERE id = $1`, [accountId]);
+    await pool.query(`UPDATE email_accounts SET status = 'needs_reconnect' WHERE id = $1 AND provider = 'gmail'`, [accountId]);
 }
 
 async function touchLastSync(accountId) {
-    await pool.query(`UPDATE email_accounts SET last_sync_at = now() WHERE id = $1`, [accountId]);
+    await pool.query(`UPDATE email_accounts SET last_sync_at = now() WHERE id = $1 AND provider = 'gmail'`, [accountId]);
 }
 
 module.exports = { listActiveAccounts, getAuthClientForAccount, getRefreshToken, markNeedsReconnect, touchLastSync };
