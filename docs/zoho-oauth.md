@@ -17,7 +17,7 @@ Provider, route and state tests use mocks; do not enable the flag until a contro
 
 ## Sync behavior
 
-From the authenticated dashboard, select Connect Zoho Mail or open Integration Settings. The customer signs into Zoho and consents; no customer API key or developer registration is required. The verified callback triggers the first import. Subsequent Sync now actions prioritize the newest Inbox and Sent pages, then optionally alternate a historical page from one folder. Each invocation has a bounded deadline and examines at most 30 message candidates, persists per-folder offsets, deduplicates by scoped provider mailbox and message ID, and stores plain message text. Offset paging can shift when mail arrives or folders change; the initial implementation does not guarantee complete history or automatic scheduled/incremental synchronization. Attachments, other folders, Zoho CRM and automated sending are not integrated. Test actual OAuth and authorized mailbox sync before release.
+From the authenticated dashboard, select Connect Zoho Mail or open Integration Settings. The customer signs into Zoho and consents; no customer API key or developer registration is required. The verified callback triggers the first import. Subsequent Sync now actions prioritize the newest Inbox and Sent pages, then optionally alternate a historical page from one folder. Each invocation has a bounded deadline and examines at most 30 message candidates, persists per-folder offsets, deduplicates by scoped provider mailbox and message ID, and stores plain message text. Offset paging can shift when mail arrives or folders change; bounded offset imports do not guarantee complete history or instant provider change tracking. Attachments, other folders, Zoho CRM and automated sending are not integrated. Test actual OAuth and authorized mailbox sync before release.
 
 ## Initial import after consent
 
@@ -26,3 +26,15 @@ After the authenticated callback verifies and saves a native mailbox, it issues 
 ## One-time application-owner setup
 
 Only the application operator registers the server-based OAuth client. Use the canonical production origin as Homepage and the exact `<PUBLIC_BASE_URL>/oauth2callback/zoho` as redirect URI. Save the Client ID and secret as encrypted hosting environment variables, not in source code or chat. Set `ZOHO_DC` to the actual Zoho account data center; customer accounts in other regions are not supported by the current single-region configuration. Leave `ZOHO_MAIL_ENABLED=false` until a controlled real connection and first import can be validated. Customers then see only normal Zoho sign-in/consent and mailbox connection status.
+
+## Automatic background synchronization
+
+Background sync is disabled by default. Apply the additive migration `src/db/migrations/010_zoho_background_sync.sql` to a testing database before enabling `ZOHO_BACKGROUND_SYNC_ENABLED=true` together with the existing OAuth configuration. A real mailbox connection must already exist.
+
+A scheduler invocation atomically selects one active Zoho mailbox by oldest previous attempt (including unsuccessful attempts), excludes active manual-import leases, and uses an expiring cooldown so concurrent scheduler calls cannot select the same mailbox. The actual import runs through the existing tenant-scoped, read-only, deduplicated sync flow and its account lease. The scheduler returns only counts, not mail content, addresses or credentials. Revoked authorization requires customer reconnection.
+
+- Vercel: the authenticated `GET /api/cron/zoho` route is configured for 03:30 UTC daily, as a conservative baseline alongside the existing Gmail schedule. It requires the existing strong `CRON_SECRET` as `Authorization: Bearer <CRON_SECRET>`; missing, invalid or short secrets fail closed.
+- Long-running worker: `npm start` uses `ZOHO_SYNC_CRON` (default every 15 minutes) when enabled.
+- For more frequent production Vercel sync, choose a plan or secure external scheduler that permits the desired cadence and call the same endpoint with the secret. Keep the secret server-side. Each tick handles one mailbox, so its effective per-mailbox frequency depends on account volume; a daily tick is not continuous near-real-time delivery.
+
+Before production, stage the migration, set the feature flag only on staging, verify scheduler authentication, account rotation, provider token refresh and ingestion of new real emails into Unified Inbox and Customer 360, including a second workspace and concurrent manual sync. No production scheduler, migration, or live mailbox change is performed by this feature branch.
