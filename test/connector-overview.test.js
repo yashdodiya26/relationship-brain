@@ -35,3 +35,11 @@ test('unavailable API fails closed and refresh is throttled',async()=>{
     await control.refresh('admin');assert.equal(count,2);
     time=60001;await control.refresh('admin');assert.equal(count,4);
 });
+
+test('shows confirmed sync time and partial first-import status without implying full history',()=>{
+    assert.match(state([{status:'active',last_sync_at:'2026-12-21T06:00:00Z'}]).text,/Last sync:.*IST/);
+    assert.match(state([{status:'active',last_sync_at:'2026-12-21T06:00:00Z'},{status:'active'}]).text,/1 first import pending/);
+    assert.match(state([{status:'active',last_sync_at:'not-a-date'}]).text,/first import pending/);
+    const multiple=state([{status:'active',last_sync_at:'2026-12-21T06:00:00Z'},{status:'active',last_sync_at:'2026-12-22T06:00:00Z'}]);
+    assert.match(multiple.text,/Oldest last sync:.*21 Dec/);
+});
