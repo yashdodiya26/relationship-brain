@@ -1,0 +1,147 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const crypto=require('node:crypto');
+const protocol=require('../src/zoho/mcp');
+const routes=require('../src/routes/zoho-mcp');
+const {createGrantStore}=require('../src/zoho/mcpGrants');
+const cipher=require('../src/security/crypto');
+const origin='https://relationship-brain-seven.vercel.app';
+const env={PUBLIC_BASE_URL:origin,ZOHO_MCP_PERSISTENCE_ENABLED:'true'};
+const workspace={id:'11111111-1111-1111-1111-111111111111',role:'owner'};
+const other={id:'22222222-2222-2222-2222-222222222222',role:'owner'};
+const session='test-session';
+const auth={sign:v=>crypto.createHmac('sha256','test').update(v).digest('base64url'),safeEqual:(a,b)=>a===b,parseCookies:req=>req.cookies||{}};
+const json=data=>new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+const nonce='a'.repeat(43);
+const makeResponse=()=>({code:200,headers:{},setHeader(k,v){this.headers[k]=v},append(k,v){this.headers[k]=[...(this.headers[k]||[]),v]},redirect(code,url){Object.assign(this,{code,url})},sendStatus(code){this.code=code}});
+const cookie=(res,name)=>decodeURIComponent((res.headers['Set-Cookie']||[]).filter(v=>v.startsWith(name+'=')).at(-1)?.split(';')[0].slice(name.length+1)||'');
+function setup({config=env,grantOverrides={},protocolOverrides={}}={}){
+    const handlers={},calls=[];
+    const grants={preflight:async()=>calls.push('preflight'),begin:async()=>calls.push('begin'),
+        save:async(...args)=>calls.push(['save',...args]),clear:async(...args)=>calls.push(['clear',...args]),...grantOverrides};
+    const impl={...protocol,exchangeCode:async(_dc,args)=>{calls.push(['exchange',args.persist]);return {accessToken:'mock.access',refreshToken:'mock.refresh'};},
+        refreshAccessToken:async(dc,args)=>{calls.push(['refresh',dc,args.refreshToken]);return {accessToken:'mock.renewed',refreshToken:'mock.rotated'};},
+        discoverTools:async(dc,access)=>{calls.push(['discover',dc,access]);return [{name:'metadata_only'}];},...protocolOverrides};
+    const pool={currentWorkspace:()=>workspace};
+    routes.mountZohoMcp({post:(p,h)=>handlers['POST '+p]=h,get:(p,h)=>handlers['GET '+p]=h},pool,{env:config,auth,grants,protocol:impl});
+    const req=(over={})=>({workspace,cookies:{rb_session:session},get:()=>origin,query:{},...over});
+    async function begin(over={}){
+        const res=makeResponse();await handlers['POST /connect/zoho-mcp/persist'](req({body:{dc:'IN',consent:'yes'},...over}),res);return res;
+    }
+    async function complete(res){
+        const state=new URL(res.url).searchParams.get('state'),result=makeResponse();
+        await handlers['GET '+routes.CALLBACK](req({query:{state,code:'mock.code'},cookies:{rb_session:session,[routes.STATE_COOKIE]:cookie(res,routes.STATE_COOKIE)}}),result);return result;
+    }
+    const read=res=>routes.consumeZohoMcpResult(req({method:'GET',cookies:{rb_session:session,[routes.RESULT_COOKIE]:cookie(res,routes.RESULT_COOKIE)}}),makeResponse(),pool,auth,config);
+    return {handlers,req,begin,complete,calls,read};
+}
+test('persistence is off by default and requires exact affirmative consent, origin and admin',async()=>{
+    assert.deepEqual(routes.availableZohoMcpPersistenceRegions({PUBLIC_BASE_URL:origin}),[]);
+    assert.deepEqual(routes.availableZohoMcpPersistenceRegions(env),['IN','US']);
+    const disabled=setup({config:{PUBLIC_BASE_URL:origin}});
+    assert.equal((await disabled.begin()).code,404);assert.deepEqual(disabled.calls,[]);
+    const s=setup();
+    for(const body of [{dc:'IN'},{dc:'IN',consent:'true'},{dc:'EU',consent:'yes'}])assert.equal((await s.begin({body})).code,400);
+    assert.equal((await s.begin({workspace:other})).code,403);
+    assert.equal((await s.begin({get:()=> 'https://other.test'})).code,403);
+    assert.deepEqual(s.calls,[]);
+});
+test('signed state cannot be downgraded or upgraded from preview to persist',()=>{
+    for(const mode of ['discover','persist']){
+        const now=Date.now(),intent=routes.createState(workspace,session,'IN',auth.sign,now,mode);
+        const read=value=>routes.readState(workspace,session,intent.state,value,auth.sign,auth.safeEqual,now);
+        assert.equal(read(intent.value).mode,mode);
+        const fields=intent.value.split('.');
+        if(mode==='persist')fields.splice(4,1);else fields.splice(4,0,'persist');
+        assert.equal(read(fields.join('.')),null);
+    }
+});
+test('saved grant follows refresh proof and discovery with renewed token, no client secrets',async()=>{
+    const s=setup(),res=await s.begin(),result=await s.complete(res);
+    assert.equal(s.read(result).status,'saved');
+    assert.deepEqual(s.calls.slice(0,5),['preflight','begin',['exchange',true],['refresh','IN','mock.refresh'],['discover','IN','mock.renewed']]);
+    assert.equal(s.calls[5][0],'save');assert.equal(s.calls[5][3],'mock.rotated');
+    assert.equal(s.calls[5][4],new URL(res.url).searchParams.get('state'));
+    assert.doesNotMatch(JSON.stringify(result),/mock\.(access|refresh|renewed|rotated|code)|metadata_only/);
+});
+test('missing refresh, refresh rejection or storage failure never claims saved',async()=>{
+    for(const protocolOverrides of [
+        {exchangeCode:async()=>({accessToken:'mock.access'})},
+        {refreshAccessToken:async()=>{throw Error('private error');}},
+        {discoverTools:async()=>{throw Error('private error');}}
+    ]){
+        const s=setup({protocolOverrides}),result=await s.complete(await s.begin());
+        assert.equal(s.read(result).status,'unavailable');
+        assert.ok(!s.calls.some(c=>Array.isArray(c)&&c[0]==='save'));
+    }
+    const s=setup({grantOverrides:{preflight:async()=>{throw Error('missing table');}}}),res=await s.begin();
+    assert.equal(s.read(res).status,'unavailable');
+    assert.ok(!s.calls.length);
+    const db=setup({grantOverrides:{save:async()=>{throw Error('stale intent');}}});
+    assert.equal(db.read(await db.complete(await db.begin())).status,'unavailable');
+});
+test('disconnect deletes only selected scoped region via explicit POST',async()=>{
+    const s=setup(),res=makeResponse();
+    await s.handlers['POST /connect/zoho-mcp/disconnect'](s.req({body:{dc:'US'}}),res);
+    assert.deepEqual(s.calls,[['clear',workspace,'US']]);assert.equal(res.url,'/connect?zoho_mcp=disconnected');
+});
+test('durable exchange and refresh use official regional token endpoint, handle rotation, fail closed',async()=>{
+    for(const dc of ['IN','US']){
+        const tokens=await protocol.exchangeCode(dc,{code:'mock.code',verifier:'v'.repeat(43),persist:true,fetchImpl:async()=>json({access_token:'mock.access',refresh_token:'mock.refresh'})});
+        assert.equal(tokens.refreshToken,'mock.refresh');
+        for(const rotated of [undefined,'mock.rotated']){
+            const renewed=await protocol.refreshAccessToken(dc,{refreshToken:tokens.refreshToken,fetchImpl:async(url,opts)=>{
+                assert.equal(url,protocol.regions[dc].tokenEndpoint);assert.equal(opts.redirect,'error');
+                assert.equal(opts.body.get('grant_type'),'refresh_token');assert.equal(opts.body.get('resource'),protocol.regions[dc].resource);
+                assert.equal(opts.body.get('client_id'),protocol.CLIENT_ID);assert.equal(opts.body.has('client_secret'),false);
+                assert.equal(opts.body.get('refresh_token'),'mock.refresh');
+                return json({access_token:'mock.new',refresh_token:rotated,token_type:'Bearer'});
+            }});
+            assert.deepEqual(renewed,{accessToken:'mock.new',refreshToken:rotated||'mock.refresh'});
+        }
+    }
+    await assert.rejects(protocol.exchangeCode('IN',{code:'mock.code',verifier:'v'.repeat(43),persist:true,fetchImpl:async()=>json({access_token:'mock.access'})}),{code:'ZOHO_MCP_REFRESH_UNAVAILABLE'});
+    for(const data of [{error:'private token data'},{access_token:'mock.token',refresh_token:'line\nbreak'},{access_token:'invalid token'}]){
+        await assert.rejects(protocol.refreshAccessToken('IN',{refreshToken:'mock.refresh',fetchImpl:async()=>json(data)}),err=>!err.message.includes('private'));
+    }
+});
+test('schema metadata opt-in retains only bounded structural JSON schemas, no tool descriptions',async()=>{
+    const inputSchema={type:'object',properties:{limit:{type:'integer'}}};
+    const metadata=await protocol.discoverTools('IN','mock.token',{includeSchemas:true,fetchImpl:async(_url,opts)=>{
+        const body=JSON.parse(opts.body);
+        if(body.method==='notifications/initialized')return new Response(null,{status:202});
+        const result=body.method==='initialize'?{protocolVersion:'2025-03-26',capabilities:{tools:{}}}:{tools:[{name:'read_mail',inputSchema,description:'ignored',outputSchema:{type:'object'}},{name:'other',inputSchema:{type:'array'}}]};
+        return json({jsonrpc:'2.0',id:body.id,result});
+    }});
+    assert.deepEqual(metadata,[{name:'read_mail',inputSchema,outputSchema:{type:'object'}},{name:'other'}]);
+});
+test('grant store encrypts tenant/region-bound secret, requires current admin scope, consumes one-time intent',async()=>{
+    const old=process.env.TOKEN_ENC_KEY;process.env.TOKEN_ENC_KEY=crypto.randomBytes(32).toString('base64');
+    try{
+        let encrypted,liveNonce=null,tokenCalls=0;
+        const pool={currentWorkspace:()=>workspace,systemQuery:async(sql,params)=>{
+            assert.equal(params[0],workspace.id);
+            if(sql.startsWith('INSERT')){liveNonce=params[2];assert.notEqual(liveNonce,nonce);return {rowCount:1};}
+            if(sql.startsWith('UPDATE')){if(liveNonce!==params[3])return {rowCount:0};encrypted=params[2];liveNonce=null;return {rowCount:1};}
+            if(sql.startsWith('DELETE')){encrypted=null;liveNonce=null;return {rowCount:1};}
+            return {rows:encrypted?[{region:'IN',refresh_verified_at:'2026-12-23T00:00:00Z',refresh_token_enc:encrypted}]:[]};
+        },systemTransaction:async(fn)=>fn({query:async(sql,params)=>{
+            assert.equal(params[0],workspace.id);
+            if(sql.startsWith('SELECT'))return {rows:[{refresh_token_enc:encrypted}]};
+            encrypted=params[2];return {rowCount:1};
+        }})};
+        const store=createGrantStore(pool);
+        await assert.rejects(store.preflight(other));await assert.rejects(store.begin({...workspace,role:'employee'},'IN',nonce));
+        await store.preflight(workspace);await store.begin(workspace,'IN',nonce);await store.save(workspace,'IN','mock.refresh',nonce);
+        assert.doesNotMatch(encrypted,/mock.refresh/);
+        assert.deepEqual(JSON.parse(cipher.decrypt(encrypted)),{version:1,organizationId:workspace.id,region:'IN',refreshToken:'mock.refresh'});
+        await assert.rejects(store.save(workspace,'IN','mock.other',nonce));
+        const listed=await store.list(workspace);assert.deepEqual(listed,[{region:'IN',status:'authorized',refresh_verified_at:'2026-12-23T00:00:00Z'}]);
+        const refresh=region=>store.refresh(workspace,region,{env,fetchImpl:async()=>{tokenCalls++;return json({access_token:'mock.access',refresh_token:'mock.rotated'});}});
+        await assert.rejects(refresh('US'));assert.equal(tokenCalls,0);
+        assert.equal(await refresh('IN'),'mock.access');assert.equal(JSON.parse(cipher.decrypt(encrypted)).refreshToken,'mock.rotated');
+        await store.begin(workspace,'IN',nonce);await store.clear(workspace,'IN');
+        await assert.rejects(store.save(workspace,'IN','mock.refresh',nonce));assert.deepEqual(await store.list(workspace),[]);
+    }finally{if(old===undefined)delete process.env.TOKEN_ENC_KEY;else process.env.TOKEN_ENC_KEY=old;}
+});

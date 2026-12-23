@@ -127,7 +127,8 @@ test('successful callback performs only code exchange and tool discovery for sel
         assert.equal(res.headers['Cache-Control'],'no-store');assert.equal(res.headers['Referrer-Policy'],'no-referrer');
         const resultCookie=readCookie(res,RESULT_COOKIE),consumeRes=response();
         const result=consumeZohoMcpResult(s.req({method:'GET',cookies:{rb_session:session,[RESULT_COOKIE]:resultCookie}}),consumeRes,s.pool,s.auth,env);
-        assert.deepEqual(result,{status:'verified',dc,toolCount:1});
+        assert.deepEqual(result,{status:'verified',dc,toolCount:1,diagnostic:{state:'MISSING_READ_TOOLS',missing:[...require('../src/zoho/mcpImportContract').REQUIRED_TOOLS],schemaFingerprints:{}}});
+        assert.equal(s.calls[1][3].includeSchemas,true);
         assert.equal(readCookie(consumeRes,RESULT_COOKIE),'');
         assert.equal(consumeZohoMcpResult(s.req({query:{zoho_mcp:'verified'}}),response(),s.pool,s.auth,env),null);
     }

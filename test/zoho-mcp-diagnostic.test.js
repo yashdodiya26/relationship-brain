@@ -1,0 +1,51 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const crypto=require('node:crypto');
+const {diagnoseImport,encodeDiagnostic,decodeDiagnostic}=require('../src/zoho/mcpDiagnostic');
+const {REQUIRED_TOOLS}=require('../src/zoho/mcpImportContract');
+const {createResult,readResult}=require('../src/routes/zoho-mcp');
+const owner={id:'11111111-1111-1111-1111-111111111111',role:'owner'};
+const session='test-session';
+const sign=v=>crypto.createHmac('sha256','test-key').update(v).digest('base64url');
+const eq=(a,b)=>a===b;
+const mockTools=REQUIRED_TOOLS.map(name=>({name,description:'PRIVATE arbitrary provider text',inputSchema:{type:'object',properties:{field:{type:'string',description:'PRIVATE schema text'}}}}));
+
+test('five arbitrary metadata tools are never treated as documented email read tools',()=>{
+ const report=diagnoseImport('IN',Array.from({length:5},(_,i)=>({name:'PRIVATE_TOOL_'+i})));
+ assert.deepEqual(report,{state:'MISSING_READ_TOOLS',missing:[...REQUIRED_TOOLS],schemaFingerprints:{}});
+ assert.deepEqual(decodeDiagnostic(encodeDiagnostic(report)),report);
+ assert.doesNotMatch(encodeDiagnostic(report),/PRIVATE/);
+});
+test('complete known schema metadata never claims import readiness or exposes provider text',()=>{
+ const report=diagnoseImport('IN',mockTools);
+ assert.equal(report.state,'REVIEW_REQUIRED');
+ assert.deepEqual(report.missing,[]);
+ assert.equal(Object.keys(report.schemaFingerprints).length,5);
+ const encoded=encodeDiagnostic(report);
+ assert.ok(encoded.length<400);
+ assert.doesNotMatch(encoded,/PRIVATE|field|schema text|description|properties/);
+ assert.deepEqual(decodeDiagnostic(encoded),report);
+});
+test('malformed diagnostic states, masks, unknown names and hashes fail closed',()=>{
+ for(const invalid of [
+    null,'REVIEW_REQUIRED~0','MISSING_READ_TOOLS~0','MISSING_READ_TOOLS~32',
+    'MISSING_READ_TOOLS~01','UNVERIFIED_SCHEMAS~1','MISSING_READ_TOOLS~1~abc',
+    'REVIEW_REQUIRED~0~'+Array(5).fill('a'.repeat(64)).join('~')+'~abc',
+    'INVALID_DISCOVERY~30','XSS~1'
+ ])assert.equal(decodeDiagnostic(invalid),null,invalid);
+ assert.equal(encodeDiagnostic({state:'MISSING_READ_TOOLS',missing:['ARBITRARY'],schemaFingerprints:{}}),null);
+});
+test('diagnostic result signed with exact workspace session expiry and cannot be altered',()=>{
+ const now=Date.now(),report=diagnoseImport('IN',mockTools);
+ const proof=createResult(owner,session,'verified','IN',5,sign,now,report);
+ assert.ok(proof.length<800);
+ const read=(value,ws=owner,binding=session,time=now)=>readResult(ws,binding,value,sign,eq,time);
+ assert.deepEqual(read(proof),{status:'verified',dc:'IN',toolCount:5,diagnostic:report});
+ assert.equal(read(proof.replace('REVIEW_REQUIRED','CONTRACT_MATCHED')),null);
+ assert.equal(read(proof,{...owner,role:'admin'}),null);
+ assert.equal(read(proof,{...owner,id:'22222222-2222-2222-2222-222222222222'}),null);
+ assert.equal(read(proof,owner,'other'),null);
+ assert.equal(read(proof,owner,session,now+120001),null);
+ assert.equal(createResult(owner,session,'error','IN',null,sign,now,report),null);
+});

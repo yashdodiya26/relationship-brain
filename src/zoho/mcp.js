@@ -85,7 +85,7 @@ async function boundedJson(response){
         throw new ZohoMcpError();
     }finally{await reader.cancel();}
 }
-async function exchangeCode(region,{code,verifier,fetchImpl=fetch}={}){
+async function exchangeCode(region,{code,verifier,persist=false,fetchImpl=fetch}={}){
     const cfg=regionConfig(region);
     if(!boundedOAuth(code)||!pkceVerifier(verifier))throw new ZohoMcpError('ZOHO_MCP_STATE');
     try{
@@ -100,13 +100,47 @@ async function exchangeCode(region,{code,verifier,fetchImpl=fetch}={}){
         if(data?.error||!accessToken(data?.access_token)||
             (data.token_type!==undefined&&String(data.token_type).toLowerCase()!=='bearer'))
             throw new ZohoMcpError('ZOHO_MCP_TOKEN');
-        // Discovery requires only a short-lived access token. Discard any
-        // refresh token; no mailbox data or credential is persisted here.
-        return {accessToken:data.access_token};
+        // Consent-preview mode never returns a refresh token. Durable grants
+        // require a separate opt-in and a validated refresh exchange.
+        if(!persist)return {accessToken:data.access_token};
+        if(!boundedOAuth(data.refresh_token))throw new ZohoMcpError('ZOHO_MCP_REFRESH_UNAVAILABLE');
+        return {accessToken:data.access_token,refreshToken:data.refresh_token};
     }catch(err){
         if(err instanceof ZohoMcpError)throw err;
         throw new ZohoMcpError('ZOHO_MCP_TOKEN');
     }
+}
+// MCP OAuth uses the same regional token endpoint with the standard
+// refresh_token grant. The runtime must prove this works before saving a grant.
+async function refreshAccessToken(region,{refreshToken,fetchImpl=fetch}={}){
+    const cfg=regionConfig(region);
+    if(!boundedOAuth(refreshToken))throw new ZohoMcpError('ZOHO_MCP_REFRESH_UNAVAILABLE');
+    try{
+        const response=await fetchImpl(cfg.tokenEndpoint,{
+            method:'POST',redirect:'error',signal:AbortSignal.timeout(REQUEST_TIMEOUT),
+            headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},
+            body:new URLSearchParams({grant_type:'refresh_token',client_id:CLIENT_ID,
+                refresh_token:refreshToken,resource:cfg.resource})
+        });
+        if(!response.ok)throw new ZohoMcpError('ZOHO_MCP_REFRESH_UNAVAILABLE');
+        const data=await boundedJson(response);
+        if(data?.error||!accessToken(data?.access_token)||
+            (data.token_type!==undefined&&String(data.token_type).toLowerCase()!=='bearer')||
+            (data.refresh_token!==undefined&&!boundedOAuth(data.refresh_token)))
+            throw new ZohoMcpError('ZOHO_MCP_REFRESH_UNAVAILABLE');
+        return {accessToken:data.access_token,refreshToken:data.refresh_token||refreshToken};
+    }catch(err){
+        if(err instanceof ZohoMcpError)throw err;
+        throw new ZohoMcpError('ZOHO_MCP_REFRESH_UNAVAILABLE');
+    }
+}
+// Only bounded structurally valid schemas are retained for separately
+// reviewed import metadata. No tool descriptions execute as instructions.
+function schemaObject(value){
+    if(!value||typeof value!=='object'||Array.isArray(value)||value.type!=='object')return false;
+    if(value.properties!==undefined&&(!value.properties||typeof value.properties!=='object'||Array.isArray(value.properties)))return false;
+    if(value.required!==undefined&&(!Array.isArray(value.required)||!value.required.every(v=>typeof v==='string')))return false;
+    return Buffer.byteLength(JSON.stringify(value))<=32768;
 }
 function matchingReply(value,id){
     if(!value||value.jsonrpc!=='2.0'||value.id!==id)return null;
@@ -154,7 +188,7 @@ async function rpcReply(response,id){
     }finally{await reader.cancel();}
 }
 
-async function discoverTools(region,token,{fetchImpl=fetch}={}){
+async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false}={}){
     const cfg=regionConfig(region);
     if(!accessToken(token))throw new ZohoMcpError('ZOHO_MCP_TOKEN');
     const deadline=Date.now()+DISCOVERY_DEADLINE;
@@ -192,18 +226,24 @@ async function discoverTools(region,token,{fetchImpl=fetch}={}){
         protocolVersion=init.protocolVersion;
         await request('notifications/initialized',undefined);
         let cursor=null;
-        const seenCursors=new Set(),names=new Set();
+        const seenCursors=new Set(),names=new Map();
         for(let page=0;page<MAX_PAGES;page++){
             const result=await request('tools/list',page+2,cursor===null?{}:{cursor});
             if(!Array.isArray(result.tools)||result.tools.length>MAX_TOOLS)throw new ZohoMcpError('ZOHO_MCP_RESPONSE_LIMIT');
             for(const item of result.tools){
                 if(typeof item?.name!=='string'||!/^[A-Za-z0-9_.:-]{1,128}$/.test(item.name))
                     throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
-                names.add(item.name);
+                const metadata={name:item.name};
+                if(includeSchemas){
+                    if(schemaObject(item.inputSchema))metadata.inputSchema=item.inputSchema;
+                    if(schemaObject(item.outputSchema))metadata.outputSchema=item.outputSchema;
+                    if(names.has(item.name)&&JSON.stringify(names.get(item.name))!==JSON.stringify(metadata))throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
+                }
+                names.set(item.name,metadata);
                 if(names.size>MAX_TOOLS)throw new ZohoMcpError('ZOHO_MCP_RESPONSE_LIMIT');
             }
             const next=result.nextCursor;
-            if(next===undefined||next===null||next==='')return [...names].map(name=>({name}));
+            if(next===undefined||next===null||next==='')return [...names.values()];
             if(typeof next!=='string'||next.length>1024||/[\u0000-\u001f\u007f]/.test(next)||seenCursors.has(next))
                 throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
             seenCursors.add(next);
@@ -215,4 +255,5 @@ async function discoverTools(region,token,{fetchImpl=fetch}={}){
         throw new ZohoMcpError('ZOHO_MCP_DISCOVERY');
     }
 }
-module.exports={regions,CLIENT_ID,REDIRECT_URI,SCOPE,ZohoMcpError,createAuthorizationUrl,exchangeCode,discoverTools};
+module.exports={regions,CLIENT_ID,REDIRECT_URI,SCOPE,ZohoMcpError,createAuthorizationUrl,exchangeCode,refreshAccessToken,discoverTools};
+

@@ -84,7 +84,7 @@ test('disconnect rejects malformed IDs, deletes only Gmail rows and does not rev
             if(name==='../db/pool') return {async query(sql,params){queries.push({sql,params});return {rowCount,rows:rowCount?[{refresh_token_enc:'cipher'}]:[]};}};
             if(name==='../security/crypto') return {decrypt:()=> 'test-token'};
             if(name==='../security/auth') return {auditSecurityEvent:async()=>{}};
-            if(name==='./zoho-mcp') return {};
+            if(name==='./zoho-mcp'||name==='../zoho/mcpDiagnostic') return {};
             if(name==='crypto') return require('node:crypto');
             throw Error('unexpected dependency '+name);
         }
