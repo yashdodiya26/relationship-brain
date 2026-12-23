@@ -76,6 +76,7 @@ const getPage=(page,options)=>{
             ${o.registrationEnabled?action('Create your account','/register'):'<p class="footnote">New company registration is currently unavailable.</p>'}`};
         case 'register':
             return {title:'Create your workspace',description:'Set up your company account. Verify your email before accessing your workspace.',body:`
+            ${o.testRegistration?'<div class="notice"><p>Testing mode: verification is available only to the approved email address.</p></div>':''}
             <form method="post" action="/register">${company}${email}${fresh}<button class="action" type="submit">Create account</button></form>
             <p class="footnote">Already have an account? ${signInLink}.</p><p class="footnote">Verified but unable to sign in? ${retrySetup}.</p>`};
         case 'verify':

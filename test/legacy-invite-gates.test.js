@@ -90,7 +90,7 @@ test('public signup and verification callback remain disabled until explicit sen
  });
 });
 test('signup submits well-formed company metadata and callback but never issues a workspace session',async()=>{
- await env({WORKSPACE_ONBOARDING_ENABLED:'true',WORKSPACE_REGISTRATION_ENABLED:'true',PUBLIC_BASE_URL:'https://app.example.test'},async()=>{
+ await env({WORKSPACE_ONBOARDING_ENABLED:'true',WORKSPACE_REGISTRATION_ENABLED:'true',WORKSPACE_REGISTRATION_MODE:'public',PUBLIC_BASE_URL:'https://app.example.test'},async()=>{
   const {app,handlers,express}=router();
   onboarding.mountOnboardingRoutes(app,express,{employeeConfig:()=>({base:'https://auth.example.test',key:'pub',issuer:'issuer'}),countAttempt:async()=>1,loginBucket:()=>''});
   const before=global.fetch;
@@ -111,7 +111,7 @@ test('signup submits well-formed company metadata and callback but never issues 
  });
 });
 test('verification activates only a provider-confirmed identity with company metadata',async()=>{
- await env({WORKSPACE_ONBOARDING_ENABLED:'true',WORKSPACE_REGISTRATION_ENABLED:'true',PUBLIC_BASE_URL:'https://app.example.test'},async()=>{
+ await env({WORKSPACE_ONBOARDING_ENABLED:'true',WORKSPACE_REGISTRATION_ENABLED:'true',WORKSPACE_REGISTRATION_MODE:'public',PUBLIC_BASE_URL:'https://app.example.test'},async()=>{
   const {app,handlers,express}=router();
   onboarding.mountOnboardingRoutes(app,express,{employeeConfig:()=>({base:'https://auth.example.test',key:'pub',issuer:'issuer'}),countAttempt:async()=>1,loginBucket:()=>''});
   transactionCount=0;
@@ -123,6 +123,25 @@ test('verification activates only a provider-confirmed identity with company met
    global.fetch=async(url,options)=>{assert.equal(url,'https://auth.example.test/auth/v1/user');assert.equal(options.headers.Authorization,'Bearer valid.token');return {ok:true,json:async()=>({id:'user',email:'person@example.test',email_confirmed_at:'2026-01-01',user_metadata:{rb_company_name:'Example Ltd'}})}};
    const ok=response();await handlers['POST /onboard/confirm'](req,ok);assert.equal(ok.code,200);assert.deepEqual(ok.body,{ok:true});assert.equal(transactionCount,1);
    assert.deepEqual(calls.at(-1).params,['organization-created','issuer','user','owner']);
+  }finally{global.fetch=before;}
+ });
+});
+
+test('test signup refuses unapproved recipient before provider or database access',async()=>{
+ await env({WORKSPACE_ONBOARDING_ENABLED:'true',WORKSPACE_REGISTRATION_ENABLED:'true',WORKSPACE_REGISTRATION_MODE:'test',WORKSPACE_REGISTRATION_TEST_EMAIL:'Owner@example.test',PUBLIC_BASE_URL:'https://app.example.test'},async()=>{
+  const {app,handlers,express}=router();
+  onboarding.mountOnboardingRoutes(app,express,{employeeConfig:()=>({base:'https://auth.example.test',key:'pub',issuer:'issuer'}),countAttempt:async()=>1,loginBucket:()=>''});
+  const before=global.fetch;let calls=0;
+  try{
+   global.fetch=async()=>{calls++;return {ok:true,json:async()=>({id:'user'})}};
+   const page=response();handlers['GET /register']({},page);assert.equal(page.code,200);assert.match(page.body,/Testing mode/);assert.doesNotMatch(page.body,/Owner@example/);
+   const req={ip:'test',body:{email:'other@example.test',company:'Example Ltd',password:'sufficiently-long-password'}};
+   const denied=response();await handlers['POST /register'](req,denied);assert.equal(denied.code,403);assert.equal(calls,0);
+   const allowed=response();req.body.email='OWNER@example.test';await handlers['POST /register'](req,allowed);assert.equal(allowed.code,200);assert.equal(calls,1);
+   global.fetch=async()=>({ok:true,json:async()=>({id:'user',email:'other@example.test',email_confirmed_at:'2026-01-01',user_metadata:{rb_company_name:'Example Ltd'}})});
+   transactionCount=0;const confirm=response();await handlers['POST /onboard/confirm']({get:()=> 'Bearer valid.token',ip:'test'},confirm);assert.equal(confirm.code,403);assert.equal(transactionCount,0);
+   process.env.WORKSPACE_REGISTRATION_TEST_EMAIL='';assert.equal(onboarding.registrationEnabled(),false);
+   process.env.WORKSPACE_REGISTRATION_MODE='misconfigured';assert.equal(onboarding.registrationEnabled(),false);
   }finally{global.fetch=before;}
  });
 });

@@ -5,7 +5,13 @@ const {sendAuthPage}=require('./authPages');
 const emailOf=value=>String(value||'').trim().toLowerCase();
 const validEmail=email=>email.length<=254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 const enabled=()=>process.env.WORKSPACE_ONBOARDING_ENABLED==='true';
-const registrationEnabled=()=>enabled()&&process.env.WORKSPACE_REGISTRATION_ENABLED==='true'&&!!canonicalOrigin(process.env.PUBLIC_BASE_URL);
+// The shared Resend testing sender is suitable for one approved recipient only.
+const testRegistration=()=>process.env.WORKSPACE_REGISTRATION_MODE==='test';
+const testRecipient=()=>emailOf(process.env.WORKSPACE_REGISTRATION_TEST_EMAIL);
+const registrationEnabled=()=>enabled()&&process.env.WORKSPACE_REGISTRATION_ENABLED==='true'
+    &&!!canonicalOrigin(process.env.PUBLIC_BASE_URL)
+    &&(process.env.WORKSPACE_REGISTRATION_MODE==='public'||(testRegistration()&&validEmail(testRecipient())));
+const registrationRecipientAllowed=email=>!testRegistration()||(validEmail(testRecipient())&&emailOf(email)===testRecipient());
 
 async function verifiedUser(cfg,token) {
     if(typeof token!=='string'||!token||token.length>8192)return null;
@@ -50,13 +56,14 @@ function mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBuc
     const config=()=>enabled()?employeeConfig():null;
     const form=express.urlencoded({extended:false,limit:'5kb'});
     const json=express.json({limit:'2kb'});
-    app.get('/register',(req,res)=>config()&&registrationEnabled()?sendAuthPage(res,'register'):res.sendStatus(404));
+    app.get('/register',(req,res)=>config()&&registrationEnabled()?sendAuthPage(res,'register',{testRegistration:testRegistration()}):res.sendStatus(404));
     app.post('/register',form,async(req,res)=>{
         const cfg=config();if(!cfg||!registrationEnabled())return res.sendStatus(404);
         const email=emailOf(req.body?.email),company=String(req.body?.company||'').trim();
         const password=typeof req.body?.password==='string'?req.body.password:'';
-        const failed=(status,error)=>sendAuthPage(res,'register',{status,error,email:email.length<=254?email:'',company:company.length<=120?company:''});
+        const failed=(status,error)=>sendAuthPage(res,'register',{status,error,email:email.length<=254?email:'',company:company.length<=120?company:'',testRegistration:testRegistration()});
         if(!validEmail(email)||!company||company.length>120||password.length<12||Buffer.byteLength(password,'utf8')>72)return failed(400,'Enter a company name, valid email and password meeting the requirements.');
+        if(!registrationRecipientAllowed(email))return failed(403,'Registration is limited to the approved test email address.');
         try {
             if(await countAttempt(loginBucket('register-ip:'+req.ip))>5||await countAttempt(loginBucket('register-email:'+email))>3)return failed(429,'Too many attempts. Please wait before trying again.');
             const url=new URL(cfg.base+'/auth/v1/signup');
@@ -80,7 +87,7 @@ function mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBuc
         try {
             if(await countAttempt(loginBucket('confirm-ip:'+req.ip))>5)return res.sendStatus(429);
             const user=await verifiedUser(cfg,token);
-            if(!user)return res.sendStatus(403);
+            if(!user||!registrationRecipientAllowed(user.email))return res.sendStatus(403);
             const company=typeof user.user_metadata?.rb_company_name==='string'?user.user_metadata.rb_company_name.trim():'';
             if(!company||company.length>120)return res.sendStatus(400);
             // The authenticated user may choose their own new company name only.
@@ -100,6 +107,7 @@ function mountOnboardingRoutes(app,express,{employeeConfig,countAttempt,loginBuc
             if(await countAttempt(loginBucket('setup-ip:'+req.ip))>5)return failed(429,'Too many attempts. Try again in 15 minutes.');
             const identity=await verifiedIdentity(cfg,email,password);
             if(!identity)return failed(401,'Verified email and correct password required.');
+            if(!registrationRecipientAllowed(identity.email))return failed(403,'Company setup is limited to the approved test account.');
             const result=await enroll(identity,company,invite);
             if(result.invalidInvite)return failed(403,'Invitation invalid, expired or already used.');
             return res.redirect('/employee/login?registered=1');
