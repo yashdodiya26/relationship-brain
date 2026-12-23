@@ -1,5 +1,6 @@
 'use strict';
-const {allowedWorkspace,visibleText}=require('./actionSignals');
+const {hasTenantReadScope}=require('./tenantReadScope');
+const {visibleText}=require('./actionSignals');
 const WINDOW_DAYS=30;
 const SCAN_LIMIT=500;
 const DISPLAY_LIMIT=30;
@@ -15,7 +16,7 @@ SELECT m.id,m.client_id,c.name AS client_name,m.channel,m.direction,m.subject,m.
 FROM messages m
 JOIN clients c ON c.id=m.client_id AND c.organization_id=m.organization_id
 WHERE m.organization_id=$1 AND m.message_ts >= $2 AND m.message_ts <= $3
- AND m.direction IN ('inbound','incoming') AND m.channel IN ('gmail','whatsapp')
+ AND m.direction IN ('inbound','incoming') AND m.channel IN ('gmail','zoho','whatsapp')
  AND COALESCE(m.sender_email,'') !~* '(@g[.]us|@broadcast|@newsletter)$'
  AND m.raw_text IS NOT NULL
 ORDER BY m.message_ts DESC,m.id DESC LIMIT $4`;
@@ -31,7 +32,7 @@ const negated=/\b(?:not|no longer|cancel(?:led|ed)?|never|don't|don’t|do not|w
 
 function extractOpportunity(row){
     if(!row || row.id==null || row.client_id==null || !INBOUND.has(row.direction) ||
-       !['gmail','whatsapp'].includes(row.channel)) return null;
+       !['gmail','zoho','whatsapp'].includes(row.channel)) return null;
     for(const sentence of visibleText(row.raw_text).split(/\n+|(?<=[.!?])\s+/)){
         const evidence=sentence.trim().replace(/\s+/g,' ');
         if(!evidence || negated.test(evidence))continue;
@@ -54,7 +55,7 @@ function extractOpportunity(row){
 }
 
 async function loadOpportunitySignals(pool,workspace,now=new Date()){
-    if(!allowedWorkspace(workspace)||pool.currentWorkspace()?.id!==workspace.id){
+    if(!hasTenantReadScope(pool,workspace)){
         const e=new Error('Workspace administrator required');e.code='FORBIDDEN';throw e;
     }
     const asOf=new Date(now);

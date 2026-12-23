@@ -1,5 +1,8 @@
 'use strict';
 
+const {canUseTenantRole}=require('../security/workspaceAccess');
+const {hasTenantReadScope}=require('./tenantReadScope');
+
 const DAY_MS = 86_400_000;
 const LOOKBACK_DAYS = 90;
 const WAIT_DAYS = 3;
@@ -14,7 +17,7 @@ SELECT m.id, m.client_id, c.name AS client_name, m.channel, m.direction,
 FROM messages m
 JOIN clients c ON c.id=m.client_id AND c.organization_id=m.organization_id
 WHERE m.organization_id=$1 AND m.message_ts >= $2 AND m.message_ts <= $3
-  AND m.direction IN ('outbound','outgoing') AND m.channel IN ('gmail','whatsapp')
+  AND m.direction IN ('outbound','outgoing') AND m.channel IN ('gmail','zoho','whatsapp')
   AND COALESCE(m.sender_email,'') !~* '(@g[.]us|@broadcast|@newsletter)$'
   AND m.raw_text IS NOT NULL
 ORDER BY m.message_ts DESC,m.id DESC
@@ -42,9 +45,7 @@ WHERE l.direction IN ('inbound','incoming') AND l.message_ts <= $4
 ORDER BY l.message_ts ASC,l.id ASC
 LIMIT $5`;
 
-const allowedWorkspace = workspace =>
-    !!workspace && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(workspace.id || '') &&
-    ['owner','admin'].includes(workspace.role);
+const allowedWorkspace = canUseTenantRole;
 
 function visibleText(body) {
     // Stop at common history/forward separators; quotations may not be
@@ -79,7 +80,7 @@ function extractCandidate(row) {
 
 async function loadActionSignals(pool, workspace, now = new Date()) {
     // Fail closed: pool.query otherwise defaults to a legacy organization.
-    if (!allowedWorkspace(workspace) || pool.currentWorkspace()?.id !== workspace.id) {
+    if (!hasTenantReadScope(pool,workspace)) {
         const err = new Error('Workspace administrator required');
         err.code = 'FORBIDDEN';
         throw err;

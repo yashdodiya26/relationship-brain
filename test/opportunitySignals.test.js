@@ -13,6 +13,7 @@ test('detects explicit requests with rule and evidence, not a deal or predicted 
     assert.match(q.rule,/quotation/);
     assert.equal('revenue' in q,false);
     assert.equal(extractOpportunity({...msg,raw_text:'We would like to place a purchase order.'}).category,'order');
+    assert.equal(extractOpportunity({...msg,channel:'zoho'}).category,'quotation');
     assert.equal(extractOpportunity({...msg,channel:'whatsapp',raw_text:'Could you arrange a demo next week?'}).category,'evaluation');
 });
 test('excludes arbitrary mentions, negated and quoted text, unlinked and outbound messages',()=>{

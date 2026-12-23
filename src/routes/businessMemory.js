@@ -12,6 +12,7 @@ function mountBusinessMemory(app,pool) {
         res.set('Cache-Control','private, no-store');
         next();
     }
+    app.get('/business-memory.html',gate,(req,res)=>res.redirect('/memory'));
     app.get('/memory',gate,(req,res)=>res.sendFile(path.join(__dirname,'../dashboard/public/business-memory.html')));
     app.post('/api/memory/search',gate,async(req,res)=>{
         try {res.json(await searchMemory(pool,req.workspace,req.body));}

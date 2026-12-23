@@ -2,6 +2,7 @@
 const crypto = require('crypto');
 const pool = require('../db/pool');
 const { canUseTenantRole, selectTenantMembership } = require('./workspaceAccess');
+const { canonicalOrigin } = require('./manualInvites');
 
 const COOKIE = 'rb_session';
 const EMPLOYEE_COOKIE = 'rb_employee_access';
@@ -69,9 +70,9 @@ const PUBLIC_PATHS = new Set(['/login', '/healthz']);
 
 function employeeConfig() {
     if(process.env.EMPLOYEE_AUTH_ENABLED!=='true') return null;
-    const base=(process.env.SUPABASE_URL||'').replace(/\/+$/,'');
+    const base=canonicalOrigin(process.env.SUPABASE_URL);
     const key=process.env.SUPABASE_PUBLISHABLE_KEY;
-    if(!base.startsWith('https://')||!key) return null;
+    if(!base||typeof key!=='string'||!key.trim()) return null;
     return {base,key,issuer:base+'/auth/v1'};
 }
 async function verifiedMembership(token) {

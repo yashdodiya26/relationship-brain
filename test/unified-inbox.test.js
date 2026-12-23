@@ -5,7 +5,8 @@ const workspace={id:'aaaaaaaa-1234-1234-1234-123456789abc',role:'owner',legacy:f
 const fake=(rows)=>{const calls=[];return {calls,currentWorkspace:()=>workspace,query:async(sql,params)=>{calls.push({sql,params});return {rows:rows.shift()||[]};}}};
 test('query rejects invalid channel, cursor, search type, control chars or unbounded limit',()=>{
  assert.deepEqual(parseQuery({channel:'whatsapp',q:' quote ',before:'7',limit:'50'}),{channel:'whatsapp',search:'quote',before:7,limit:50});
- for(const query of [{channel:'zoho'},{channel:['gmail']},{before:'1 OR 1=1'},{before:'0'},{q:['a']},{q:'\0'},{q:'x'.repeat(161)},{limit:'51'}])assert.throws(()=>parseQuery(query),{status:400});
+ assert.equal(parseQuery({channel:'zoho'}).channel,'zoho');
+ for(const query of [{channel:'unknown'},{channel:['gmail']},{before:'1 OR 1=1'},{before:'0'},{q:['a']},{q:'\0'},{q:'x'.repeat(161)},{limit:'51'}])assert.throws(()=>parseQuery(query),{status:400});
 });
 test('owner/admin only and matching tenant context before SQL',async()=>{
  for(const wrong of [{...workspace,role:'employee'},{...workspace,id:'bbbbbbbb-1234-1234-1234-123456789abc'},{...workspace,role:'admin'},null]){

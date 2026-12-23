@@ -25,10 +25,13 @@ function validateSearch(body) {
     if(body.customerId != null && body.customerId !== '') {
         customerId=Number(body.customerId);
         if(!Number.isSafeInteger(customerId)||customerId<=0||customerId>2147483647||
-            !['number','string'].includes(typeof body.customerId)) throw new MemoryInputError('Invalid customer.');
+            !['number','string'].includes(typeof body.customerId)||
+            (typeof body.customerId==='string'&&!/^\d+$/.test(body.customerId))) throw new MemoryInputError('Invalid customer.');
     }
+    const channel=body.channel==null||body.channel===''?null:body.channel;
+    if(channel!==null&&!['gmail','zoho','whatsapp'].includes(channel))throw new MemoryInputError('Invalid channel.');
     if (!terms.length && !customerId && !from && !to) throw new MemoryInputError('Enter specific keywords or a date range.');
-    return {question:question.trim(),terms,from,to,customerId};
+    return {question:question.trim(),terms,from,to,customerId,channel};
 }
 
 // Tenant role + explicit organization filters are required together. Full corpus
@@ -44,6 +47,7 @@ const SEARCH_SQL = "SELECT m.id,m.client_id,m.channel,m.direction,m.message_ts,"
     "AND ($3::date IS NULL OR m.message_ts >= ($3::date::timestamp AT TIME ZONE 'UTC')) "+
     "AND ($4::date IS NULL OR m.message_ts < (($4::date+1)::timestamp AT TIME ZONE 'UTC')) "+
     "AND ($5::integer IS NULL OR m.client_id=$5) "+
+    "AND ($6::text IS NULL OR m.channel=$6) "+
     "AND (cardinality($2::text[])=0 OR r.score>0) "+
     "AND (m.channel<>'whatsapp' OR COALESCE(m.sender_email,'') NOT LIKE '%@g.us' AND COALESCE(m.sender_email,'') NOT LIKE '%@newsletter' AND COALESCE(m.sender_email,'') NOT LIKE '%status@broadcast%') "+
     "ORDER BY r.score DESC,m.message_ts DESC NULLS LAST,m.id DESC LIMIT 12";
@@ -56,15 +60,15 @@ const SOURCE_SQL = "SELECT m.id,m.channel,m.direction,m.message_ts,LEFT(COALESCE
 
 function canRead(workspace, current) {
     return !!workspace && !!current && UUID.test(workspace.id||'') && workspace.id===current.id &&
-        workspace.role===current.role && ALLOWED_ROLES.has(workspace.role);
+        workspace.role===current.role && (workspace.legacy===true)===(current.legacy===true) && (workspace.legacy!==true||workspace.role==='owner') && ALLOWED_ROLES.has(workspace.role);
 }
 
 async function searchMemory(pool,workspace,body) {
     if(!canRead(workspace,pool.currentWorkspace())) throw new Error('Workspace context required');
     const input=validateSearch(body);
-    const {rows}=await pool.query(SEARCH_SQL,[workspace.id,input.terms,input.from,input.to,input.customerId]);
+    const {rows}=await pool.query(SEARCH_SQL,[workspace.id,input.terms,input.from,input.to,input.customerId,input.channel]);
     return {
-        mode:'evidence-only',question:input.question,terms:input.terms,
+        mode:'evidence-only',question:input.question,terms:input.terms,filters:{from:input.from,to:input.to,customerId:input.customerId,channel:input.channel},
         note:'Ranked keyword matches only; no model-generated conclusions. Evidence may be incomplete.',
         sources:rows.map(row=>({citation:'M'+row.id,messageId:row.id,customerId:row.client_id,
             channel:row.channel,direction:row.direction,timestamp:row.message_ts,

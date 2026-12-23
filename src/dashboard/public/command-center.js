@@ -42,7 +42,7 @@
     function renderGraph(){
       const graph=$('relationship-nodes');graph.replaceChildren();
       const panel=$('selected-client');
-      if(!state.clients){graph.append(text('p','Customer data unavailable.','muted'));panel.replaceChildren(text('p','No customer selected.','muted'));return;}
+      if(!state.clients){$('graph-count').textContent='Records unavailable';graph.append(text('p','Customer data unavailable.','muted'));panel.replaceChildren(text('p','No customer selected.','muted'));return;}
       const rows=relationships(state.clients,$('search').value);
       $('graph-count').textContent=rows.length+' shown · '+state.clients.length+' customer records';
       for(const c of rows){

@@ -1,9 +1,9 @@
 'use strict';
 
-const {canUseTenantRole}=require('../security/workspaceAccess');
+const {hasTenantReadScope}=require('./tenantReadScope');
 const MAX_ID=2147483647;
 class InboxError extends Error {constructor(status,message){super(message);this.status=status;}}
-const CHANNELS=new Set(['gmail','whatsapp']);
+const CHANNELS=new Set(['gmail','zoho','whatsapp']);
 function positiveInt(value,max=MAX_ID){
     if(typeof value!=='string'||!/^[1-9]\d*$/.test(value))return null;
     const n=Number(value);return Number.isSafeInteger(n)&&n<=max?n:null;
@@ -20,14 +20,13 @@ function parseQuery(query={}){
     return {channel,search:search.trim(),before,limit};
 }
 function gate(pool,workspace){
-    const current=pool.currentWorkspace();
-    if(!canUseTenantRole(workspace)||!canUseTenantRole(current)||current.id!==workspace.id||current.role!==workspace.role)
+    if(!hasTenantReadScope(pool,workspace))
         throw new InboxError(403,'Workspace administrator required');
 }
 // Skip group and broadcast records, including imported WhatsApp identifiers.
 // All values from the caller use bound parameters. Never return HTML bodies,
 // email credentials, or attachments through this read-only view.
-const VISIBLE="m.channel IN ('gmail','whatsapp') AND (m.channel<>'whatsapp' OR COALESCE(m.sender_email,'') !~* '(@g[.]us|@broadcast|@newsletter)$')";
+const VISIBLE="m.channel IN ('gmail','zoho','whatsapp') AND (m.channel<>'whatsapp' OR COALESCE(m.sender_email,'') !~* '(@g[.]us|@broadcast|@newsletter)$')";
 const JOIN=' LEFT JOIN clients c ON c.id=m.client_id AND c.organization_id=m.organization_id ';
 const SEARCH="($2::text IS NULL OR m.channel=$2) AND ($3::text='' OR strpos(lower(concat_ws(' ',c.name,m.sender_email,m.subject,left(m.raw_text,20000))),lower($3))>0)";
 const TIME="COALESCE(m.message_ts,m.created_at,'-infinity'::timestamptz)";

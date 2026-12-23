@@ -56,7 +56,7 @@ require('../routes/whatsappChatImport').mountChatImport(app,pool);
 app.get('/api/workspace',(req,res)=>res.json({id:req.workspace.id,name:req.workspace.name,role:req.workspace.role,legacy:req.workspace.legacy,memoryEnabled:process.env.BUSINESS_MEMORY_ENABLED==='true',whatsappImportEnabled:process.env.WHATSAPP_CHAT_IMPORT_ENABLED==='true'}));
 require('../security/onboarding').mountInviteRoutes(app);
 app.use((req,res,next)=>{
-    const restricted=req.path.startsWith('/connect')||req.path==='/oauth2callback'||req.path==='/api/sync/gmail';
+    const restricted=req.path.startsWith('/connect')||req.path==='/oauth2callback'||req.path==='/oauth2callback/zoho'||req.path==='/api/zoho/sync'||req.path==='/api/sync/gmail';
     if(restricted&&!['owner','admin'].includes(req.workspace?.role))return res.status(403).json({error:'Workspace administrator required'});
     next();
 });
@@ -132,7 +132,7 @@ app.get('/api/gmail/messages/:id/attachments/:index', async (req,res) => {
     const id=Number(req.params.id), index=Number(req.params.index);
     if(!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(index)||index<0) return res.sendStatus(400);
     try {
-        const {rows}=await pool.query("SELECT m.external_id,m.email_account_id,m.gmail_metadata FROM messages m JOIN email_accounts a ON a.id=m.email_account_id WHERE m.id=$1 AND m.channel='gmail' AND a.status='active'",[id]);
+        const {rows}=await pool.query("SELECT m.external_id,m.email_account_id,m.gmail_metadata FROM messages m JOIN email_accounts a ON a.id=m.email_account_id AND a.organization_id=m.organization_id AND a.provider='gmail' WHERE m.id=$1 AND m.channel='gmail' AND a.status='active'",[id]);
         const msg=rows[0], attachment=msg?.gmail_metadata?.attachments?.[index];
         if(!attachment) return res.sendStatus(404);
         const limit=3*1024*1024;
@@ -267,7 +267,7 @@ app.get('/api/conversations', async (req, res) => {
     try {
         let { channel } = req.query;
         if (channel === 'email') channel = 'gmail';
-        if (channel && !['gmail', 'whatsapp'].includes(channel)) {
+        if (channel && !['gmail', 'zoho', 'whatsapp'].includes(channel)) {
             return res.status(400).json({ error: 'Invalid channel' });
         }
 
@@ -330,7 +330,7 @@ app.get('/api/conversations/:sender', async (req, res) => {
                    )
                )
              ORDER BY m.message_ts ASC`,
-            [sender, ['gmail','whatsapp'].includes(req.query.channel) ? req.query.channel : null]
+            [sender, ['gmail','zoho','whatsapp'].includes(req.query.channel) ? req.query.channel : null]
         );
         res.json(result.rows);
     } catch (err) {

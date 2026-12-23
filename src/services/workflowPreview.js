@@ -1,5 +1,6 @@
 'use strict';
-const {allowedWorkspace,loadActionSignals}=require('./actionSignals');
+const {hasTenantReadScope}=require('./tenantReadScope');
+const {loadActionSignals}=require('./actionSignals');
 const {loadOpportunitySignals}=require('./opportunitySignals');
 
 const RULES=[
@@ -60,7 +61,7 @@ function buildWorkflowPreview(actions,opportunities,asOf){
 }
 
 async function loadWorkflowPreview(pool,workspace,now=new Date()){
-    if(!allowedWorkspace(workspace)||pool.currentWorkspace()?.id!==workspace.id){
+    if(!hasTenantReadScope(pool,workspace)){
         const e=new Error('Workspace administrator required');e.code='FORBIDDEN';throw e;
     }
     const asOf=new Date(now);

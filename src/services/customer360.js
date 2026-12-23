@@ -1,7 +1,9 @@
 'use strict';
 
+const {hasTenantReadScope}=require('./tenantReadScope');
+
 const MAX_ID = 2147483647;
-const CHANNELS = new Set(['gmail', 'whatsapp']);
+const CHANNELS = new Set(['gmail', 'zoho', 'whatsapp']);
 const DATE_SQL = "COALESCE(m.message_ts,m.created_at,'-infinity'::timestamptz)";
 
 class Customer360Error extends Error {
@@ -28,7 +30,7 @@ function parseOptions(clientId, query = {}) {
 
 async function loadCustomer360(pool, workspace, clientId, query) {
     // No fallback to the default organization: require the authenticated request context.
-    if (!workspace?.id || !['owner','admin'].includes(workspace.role) || pool.currentWorkspace()?.id !== workspace.id || pool.currentWorkspace()?.role !== workspace.role) {
+    if (!hasTenantReadScope(pool,workspace)) {
         throw new Customer360Error(403, 'Workspace required');
     }
     const { id, limit, before, channel } = parseOptions(clientId, query);

@@ -14,8 +14,9 @@ a{color:var(--accent);text-decoration:none}button,select{font:inherit;color:var(
 <a href="/">← Workspace</a>
 <p class="muted" style="margin-top:18px">Customer 360 / Relationship history</p>
 <h1 id="name">Loading customer…</h1><p class="muted" id="identity"></p><div class="chips" id="tags"></div>
+<a id="memory-link" class="source" hidden>Search this customer’s memory →</a>
 </header>
-<p id="notice" class="status" role="status" aria-live="polite">Loading workspace records…</p>
+<p id="notice" class="status" role="status" aria-live="polite">Loading workspace records…</p><button type="button" id="retry" hidden>Retry customer history</button>
 <div id="profile" hidden>
 <section class="metrics" aria-label="Customer metrics">
 <div class="metric"><p class="muted">Communications</p><strong id="message-count">—</strong></div>
@@ -25,7 +26,7 @@ a{color:var(--accent);text-decoration:none}button,select{font:inherit;color:var(
 </section>
 <div class="cols">
 <section class="panel">
-<div class="head"><h2>Unified timeline</h2><select id="channel" aria-label="Communication channel"><option value="">All channels</option><option value="gmail">Gmail</option><option value="whatsapp">WhatsApp</option></select></div>
+<div class="head"><h2>Unified timeline</h2><select id="channel" aria-label="Communication channel"><option value="">All channels</option><option value="gmail">Gmail</option><option value="zoho">Zoho Mail</option><option value="whatsapp">WhatsApp</option></select></div>
 <div id="timeline"></div><button class="load-more" id="more" hidden>Load earlier messages</button>
 </section>
 <aside class="side"><section class="panel"><h2>Open tasks</h2><p class="muted">Up to 30 pending or overdue records.</p><div id="tasks"></div></section><section class="panel"><h2>Meeting history</h2><p class="muted">Latest 20 by scheduled date.</p><div id="meetings"></div></section></aside>

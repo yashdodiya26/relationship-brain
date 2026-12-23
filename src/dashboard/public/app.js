@@ -394,7 +394,7 @@ async function initWorkspace(){
     document.getElementById('role-caption').textContent=canManageConnections()?'Administration':'Workspace access';
     if(canManageConnections()){
       document.getElementById('admin-nav-group').classList.remove('hidden');
-      document.getElementById('nav-command-center')?.classList.remove('hidden');
+      for(const id of ['nav-command-center','nav-inbox','nav-workflows']) document.getElementById(id)?.classList.remove('hidden');
       if(workspaceInfo.whatsappImportEnabled===true) document.getElementById('nav-wa-import')?.classList.remove('hidden');
       if(workspaceInfo.memoryEnabled===true) document.getElementById('nav-memory')?.classList.remove('hidden');
     }else{
