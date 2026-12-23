@@ -203,7 +203,8 @@ async function discoverTools(region,token,{fetchImpl=fetch,includeSchemas=false,
         const metadataNames=['ZohoMCP_getFeatures','ZohoMCP_listTools','ZohoMCP_getSchema'];
         let planned=null;
         if(reviewProducts&&method==='tools/call'&&metadataNames.includes(params?.name)&&confirmedService&&reviewedTools){
-            const toolNames=params?.arguments?.tool_names??params?.arguments?.toolNames??params?.arguments?.tool_name??params?.arguments?.toolName;
+            const args=params?.arguments?.query_params??params?.arguments;
+            const toolNames=args?.tool_names??args?.toolNames??args?.tool_name??args?.toolName;
             planned=planMetadataArgs(reviewedTools,params.name,confirmedService,typeof toolNames==='string'?[toolNames]:toolNames??[]);
         }
         const metadataCall=planned!==null&&JSON.stringify(planned)===JSON.stringify(params.arguments);

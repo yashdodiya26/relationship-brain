@@ -40,7 +40,8 @@ function productReviewValid(review){
     if(Object.keys(review).length!==(mail?3:2)||mail&&(review.state!=='mail_found'||!mailReviewValid(review.mailReview)))return false;
     return review.state==='mail_found'?MAIL_SERVICE_NAMES.includes(review.serviceName):review.serviceName===null;
 }
-function validArgs(schema,args){
+function validArgs(schema,args,depth=0){
+    if(depth>1)return false;
     if(!plainObject(schema)||schema.type!=='object'||!plainObject(schema.properties)||!plainObject(args)||
        !Array.isArray(schema.required??[])||!(schema.required??[]).every(k=>typeof k==='string')||
        !(schema.required??[]).every(k=>Object.hasOwn(args,k)))return false;
@@ -49,6 +50,7 @@ function validArgs(schema,args){
     if(!Object.keys(schema).every(k=>envelope.has(k))||(schema.additionalProperties!==undefined&&typeof schema.additionalProperties!=='boolean'))return false;
     function matches(rule,value){
         if(!plainObject(rule))return false;
+        if(rule.type==='object')return depth===0&&validArgs(rule,value,depth+1);
         const allowed=new Set([...common,'type','enum','const','minLength','maxLength','minItems','maxItems','items','uniqueItems','minimum','maximum']);
         if(!Object.keys(rule).every(k=>allowed.has(k)))return false;
         if(Object.hasOwn(rule,'enum')&&(!Array.isArray(rule.enum)||!rule.enum.includes(value)))return false;
@@ -77,21 +79,31 @@ function planMetadataArgs(tools,name,serviceName,toolNames=[]){
     if(matches.length!==1)return null;
     const schema=matches[0].inputSchema;
     if(!plainObject(schema?.properties)||!Array.isArray(schema.required??[]))return null;
-    const serviceKeys=['service_name','serviceName'].filter(k=>Object.hasOwn(schema.properties,k));
+    // Live Zoho progressive wrappers may nest the fixed metadata arguments
+    // under query_params. Only the exact observed envelope is supported.
+    const nested=Object.hasOwn(schema.properties,'query_params');
+    const target=nested?schema.properties.query_params:schema;
+    if(!plainObject(target)||target.type!=='object'||!plainObject(target.properties)||!Array.isArray(target.required??[]))return null;
+    if(nested&&['service_name','serviceName','service_names','serviceNames','tool_names','toolNames','tool_name','toolName'].some(k=>Object.hasOwn(schema.properties,k)))return null;
+    const serviceKeys=['service_name','serviceName','service_names','serviceNames'].filter(k=>Object.hasOwn(target.properties,k));
     if(serviceKeys.length!==1)return null;
-    const args={[serviceKeys[0]]:serviceName};
-    if(name==='ZohoMCP_listTools'&&(schema.required??[]).includes('page'))args.page=1;
+    const serviceKey=serviceKeys[0];
+    const serviceRule=target.properties[serviceKey];
+    if(!['string','array'].includes(serviceRule?.type))return null;
+    const args={[serviceKey]:serviceRule.type==='array'?[serviceName]:serviceName};
+    if(name==='ZohoMCP_listTools'&&(target.required??[]).includes('page'))args.page=1;
     if(name==='ZohoMCP_getSchema'){
         if(!Array.isArray(toolNames)||!toolNames.length||toolNames.length>REQUIRED_TOOLS.length||
            new Set(toolNames).size!==toolNames.length||toolNames.some(v=>!REQUIRED_TOOLS.includes(v)))return null;
-        const keys=['tool_names','toolNames','tool_name','toolName'].filter(k=>Object.hasOwn(schema.properties,k));
+        const keys=['tool_names','toolNames','tool_name','toolName'].filter(k=>Object.hasOwn(target.properties,k));
         if(keys.length!==1)return null;
-        const key=keys[0],rule=schema.properties[key];
+        const key=keys[0],rule=target.properties[key];
         if(rule?.type==='array')args[key]=toolNames;
         else if(rule?.type==='string'&&toolNames.length===1)args[key]=toolNames[0];
         else return null;
     }
-    return validArgs(schema,args)?args:null;
+    const envelope=nested?{query_params:args}:args;
+    return validArgs(schema,envelope)?envelope:null;
 }
 function metadataObjects(result){
     if(!plainObject(result)||result.isError===true)return null;
@@ -222,11 +234,21 @@ function shape(schema){
     if(!plainObject(schema)||schema.type!=='object'||!plainObject(schema.properties??{})||
        !Array.isArray(schema.required??[])||!(schema.required??[]).every(v=>typeof v==='string'))return ['',[],0];
     const props=schema.properties??{},required=new Set(schema.required??[]);
-    const names=Object.keys(props).sort().filter(k=>IDS.has(k)).slice(0,MAX_FIELDS);
-    const fields=names.map(k=>[k,TYPE.includes(props[k]?.type)?props[k].type:'unknown',required.has(k)?1:0]);
-    // Only top-level structural names are shown. Unknown, nested or capped
-    // metadata is still bound by the fingerprint, and requires further review.
-    const hidden=Math.min(999,Object.keys(props).length-fields.length);
+    const fields=[];let total=Object.keys(props).length;
+    const field=(name,rule,needed)=>[name,TYPE.includes(rule?.type)?rule.type:'unknown',needed?1:0];
+    for(const name of Object.keys(props).sort()){
+        if(IDS.has(name))fields.push(field(name,props[name],required.has(name)));
+        // Only one level of known provider parameter envelopes, with an
+        // allowlist for both segments; no data, descriptions or examples.
+        if(['query_params','body'].includes(name)&&plainObject(props[name]?.properties)){
+            const children=props[name].properties,req=new Set(Array.isArray(props[name].required)?props[name].required:[]);
+            total+=Object.keys(children).length;
+            for(const key of Object.keys(children).sort())if(IDS.has(key))fields.push(field(name+'.'+key,children[key],req.has(key)));
+        }
+    }
+    fields.sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
+    fields.splice(MAX_FIELDS);
+    const hidden=Math.min(999,total-fields.length);
     if(Buffer.byteLength(JSON.stringify(schema))>32768)return ['',[],hidden];
     return [createHash('sha256').update(JSON.stringify(schema)).digest('hex'),fields,hidden];
 }
@@ -242,6 +264,12 @@ function reviewProgressive(tools){
     const rows=WRAPPERS.filter(n=>recognized.has(n)).map(name=>[name,...shape(recognized.get(name).inputSchema)]);
     return {state:'PROGRESSIVE_REVIEW_REQUIRED',wrappers:rows};
 }
+function validFieldName(name){
+    if(typeof name!=='string')return false;
+    if(IDS.has(name))return true;
+    const [parent,child,...rest]=name.split('.');
+    return rest.length===0&&['query_params','body'].includes(parent)&&IDS.has(child);
+}
 function validateRows(rows,allowed){
     if(!Array.isArray(rows)||rows.length>allowed.length)return false;
     let last=-1;
@@ -254,7 +282,7 @@ function validateRows(rows,allowed){
         last=pos;
         let prev='';
         for(const f of fields){
-            if(!Array.isArray(f)||f.length!==3||!IDS.has(f[0])||f[0]<=prev||!TYPE.includes(f[1])||![0,1].includes(f[2]))return false;
+            if(!Array.isArray(f)||f.length!==3||!validFieldName(f[0])||f[0]<=prev||!TYPE.includes(f[1])||![0,1].includes(f[2]))return false;
             prev=f[0];
         }
     }

@@ -92,3 +92,14 @@ test('product review recognizes only exact approved service_name metadata and re
  assert.equal(encodeDiagnostic({...review,productReview:{state:'mail_found',serviceName:'private@home.test'}}),null);
  assert.equal(encodeDiagnostic({...review,productReview:{state:'mail_found',serviceName:'mail',secret:'SECRET'}}),null);
 });
+
+test('review reports allowlisted nested query field shapes without exposing provider strings',()=>{
+ const report=diagnoseImport('IN',[{name:'ZohoMCP_getFeatures',inputSchema:{
+   type:'object',properties:{query_params:{type:'object',properties:{
+     service_name:{type:'string',enum:['PRIVATE_VALUE']},'private@example.test':{type:'string'}
+   },required:['service_name']}},required:['query_params']
+ }}]);
+ assert.deepEqual(report.wrappers[0].slice(2),[[['query_params','object',1],['query_params.service_name','string',1]],1]);
+ assert.doesNotMatch(JSON.stringify(report),/PRIVATE_VALUE|example.test/);
+ assert.deepEqual(decodeDiagnostic(encodeDiagnostic(report)),report);
+});
