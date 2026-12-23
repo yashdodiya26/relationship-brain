@@ -6,12 +6,12 @@ const fs=require('node:fs');
 const path=require('node:path');
 const source=p=>fs.readFileSync(path.resolve(__dirname,'..',p),'utf8');
 
-async function render({regions=['IN','US'],result=null,query={},rows=[]}={}){
+async function render({regions=['IN','US'],result=null,query={},rows=[],persistenceRegions=[],grants=[],grantsError=false}={}){
  const handlers={};
  const mocks={
    express:{Router:()=>({get:(p,h)=>handlers[p]=h,post:()=>{}})},
    crypto:{},googleapis:{},'../db/pool':{query:async()=>({rows})},'../security/crypto':{},'../security/auth':{},'../gmail/accounts':{},
-   './zoho-mcp':{availableZohoMcpRegions:()=>regions,consumeZohoMcpResult:async()=>result}
+   './zoho-mcp':{availableZohoMcpRegions:()=>regions,consumeZohoMcpResult:async()=>result,availableZohoMcpPersistenceRegions:()=>persistenceRegions,listZohoMcpGrants:async()=>{if(grantsError)throw Error('unavailable');return grants}}
  };
  const context={module:{exports:{}},require:name=>mocks[name],process:{env:{}},URL,console};
  vm.runInNewContext(source('src/routes/connect.js'),context);
@@ -68,4 +68,26 @@ test('production canonical public-client gate exposes both regional buttons by d
  const disabled=await render({regions:availableZohoMcpRegions({...production,ZOHO_MCP_ENABLED:'false'})});
  assert.doesNotMatch(disabled.html,/action="\/connect\/zoho-mcp"/);
  assert.deepEqual(availableZohoMcpRegions({PUBLIC_BASE_URL:'https://other.example'}),[]);
+});
+
+test('ongoing authorization is separately gated, consented, and never claims mailbox sync',async()=>{
+ const disabled=await render();
+ assert.doesNotMatch(disabled.html,/action="\/connect\/zoho-mcp\/persist"/);
+ const res=await render({persistenceRegions:['IN','US','evil'],grants:[{region:'IN',status:'authorized',refresh_token:'PRIVATE'}]});
+ assert.match(res.html,/Ongoing authorization saved · Email sync not enabled/);
+ assert.match(res.html,/action="\/connect\/zoho-mcp\/disconnect"/);
+ assert.match(res.html,/name="dc" value="IN">Remove stored access/);
+ assert.match(res.html,/name="consent" value="yes" required/);
+ assert.match(res.html,/name="dc" value="US">Authorize ongoing access/);
+ assert.doesNotMatch(res.html,/PRIVATE|value="evil"|value="IN">Authorize ongoing access/);
+ const failed=await render({persistenceRegions:['IN'],grantsError:true});
+ assert.match(failed.html,/Saved authorization status could not be loaded/);
+ assert.doesNotMatch(failed.html,/action="\/connect\/zoho-mcp\/persist"/);
+});
+test('saved confirmation accurately distinguishes grant from mailbox connectivity',async()=>{
+ const saved=await render({result:{status:'saved',dc:'IN',toolCount:5}});
+ assert.match(saved.html,/Ongoing authorization saved · India/);
+ assert.match(saved.html,/Mailbox identity, email import and automatic sync are not enabled yet/);
+ const unavailable=await render({result:{status:'unavailable',dc:'IN'}});
+ assert.match(unavailable.html,/Ongoing authorization could not be verified or saved/);
 });
