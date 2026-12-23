@@ -361,3 +361,43 @@ test('metadata trace limits provider output to non-mail structural keys and oper
  assert.deepEqual(trace.errors,['invalid']);
  assert.doesNotMatch(JSON.stringify(trace),/PRIVATE_TOKEN|SECRET|example.com|1000.private/);
 });
+
+test('actual Zoho progressive service names and read groups permit only exact prefixed read schemas',async()=>{
+ const {REQUIRED_TOOLS}=require('../src/zoho/mcpImportContract');
+ const {planMetadataArgs}=require('../src/zoho/mcpProgressiveReview');
+ const names=REQUIRED_TOOLS.map(n=>'ZohoMail_'+n);
+ const object=(properties,required)=>({type:'object',properties,required});
+ const wrap=(properties,required)=>object({query_params:object(properties,required)},['query_params']);
+ const service={type:'string'};
+ const tools=[
+  {name:'ZohoMCP_listProducts',inputSchema:object({},[])},
+  {name:'ZohoMCP_getFeatures',inputSchema:wrap({service_name:service},['service_name'])},
+  {name:'ZohoMCP_listTools',inputSchema:wrap({service_name:service,groups:{type:'array',items:{type:'string'},maxItems:5},page:{type:'integer'},page_size:{type:'integer'}},['service_name'])},
+  {name:'ZohoMCP_getSchema',inputSchema:wrap({service_name:service,tool_name:{type:'string'},tool_names:{type:'array',items:{type:'string'}}},['service_name'])},
+  {name:'ZohoMCP_executeTool',inputSchema:object({},[])}
+ ];
+ const calls=[],review=await protocol.discoverProgressiveProducts('IN','mock.token',{fetchImpl:async(_url,opts)=>{
+   const body=JSON.parse(opts.body);
+   if(body.method==='notifications/initialized')return new Response(null,{status:202});
+   let result;
+   if(body.method==='initialize')result={protocolVersion:'2025-03-26',capabilities:{tools:{}}};
+   else if(body.method==='tools/list')result={tools};
+   else{
+      const {name,arguments:args}=body.params;calls.push(body.params);
+      if(name==='ZohoMCP_listProducts')result={structuredContent:{data:{products:[{service_name:'ZohoMail'}]}}};
+      else if(name==='ZohoMCP_getFeatures')result={structuredContent:{data:{groups:[{name:'Accounts'},{name:'Folders'},{name:'Messages'},{name:'Message Actions'}]}}};
+      else if(name==='ZohoMCP_listTools'){
+        assert.deepEqual(args.query_params.groups,['Accounts','Folders','Messages']);
+        result={structuredContent:{data:{tools:[...names.map(name=>({name})),{name:'ZohoMail_sendEmail'}]}}};
+      }else if(name==='ZohoMCP_getSchema'){
+        assert.deepEqual(args.query_params.tool_names,names);
+        result={structuredContent:{data:{tools:names.map(name=>({name,input_schema:object({},[])}))}}};
+      }else throw Error('unknown wrapper');
+   }
+   return json({jsonrpc:'2.0',id:body.id,result});
+ }});
+ assert.equal(review.productReview.mailReview.stage,'schemas_discovered');
+ assert.deepEqual(review.productReview.mailReview.tools,REQUIRED_TOOLS);
+ assert.equal(planMetadataArgs(tools,'ZohoMCP_getSchema','ZohoMail',['ZohoMail_sendEmail']),null);
+ assert.equal(planMetadataArgs(tools,'ZohoMCP_listTools','ZohoMail',[],{groups:['Message Actions']}),null);
+});
