@@ -394,11 +394,13 @@ async function initWorkspace(){
     document.getElementById('role-caption').textContent=canManageConnections()?'Administration':'Workspace access';
     if(canManageConnections()){
       document.getElementById('admin-nav-group').classList.remove('hidden');
+      window.ConnectorOverview?.refresh(workspaceInfo.role,true);
       for(const id of ['nav-command-center','nav-inbox','nav-workflows']) document.getElementById(id)?.classList.remove('hidden');
       if(workspaceInfo.whatsappImportEnabled===true) document.getElementById('nav-wa-import')?.classList.remove('hidden');
       if(workspaceInfo.memoryEnabled===true) document.getElementById('nav-memory')?.classList.remove('hidden');
     }else{
       document.getElementById('gmail-sync-button').classList.add('hidden');
+      window.ConnectorOverview?.hide();
     }
     if(canManageTeam()){
       document.getElementById('overview-access').classList.remove('hidden');
@@ -409,6 +411,7 @@ async function initWorkspace(){
   }catch(_){
     document.getElementById('workspace-role').textContent='Session unavailable';
     document.getElementById('role-caption').textContent='Refresh or sign in again';
+    window.ConnectorOverview?.hide();
     document.getElementById('gmail-sync-button').classList.add('hidden');
   }
 }
@@ -483,7 +486,7 @@ function refreshAll() {
   loadSummary();
   loadTasks();
   loadMeetings();
-  if(currentTab==='overview')loadRecentClients();
+  if(currentTab==='overview'){loadRecentClients();if(canManageConnections())window.ConnectorOverview?.refresh(workspaceInfo.role);}
   if(currentTab==='access'&&canManageTeam())loadAccessPanel();
 }
 

@@ -3,7 +3,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
 const {zohoConfig,SCOPES,authorizationUrl,callbackRegionMatches,exchangeAuthorizationCode,getPrimaryMailbox,selectPrimaryMailbox,getZohoAccessToken,revokeZohoToken}=require('../src/zoho/oauth');
-const {STATE_COOKIE,STATE_TTL_MS,createState,validState,sessionBinding,stateCookie,saveMailbox,mountZohoConnect}=require('../src/routes/zohoConnect');
+const {STATE_COOKIE,STATE_TTL_MS,FIRST_SYNC_COOKIE,FIRST_SYNC_TTL_MS,createState,validState,sessionBinding,stateCookie,createInitialZohoSync,validInitialZohoSync,firstSyncCookie,consumeInitialZohoSync,saveMailbox,mountZohoConnect}=require('../src/routes/zohoConnect');
 const env={ZOHO_MAIL_ENABLED:'true',ZOHO_DC:'IN',ZOHO_CLIENT_ID:'test-id',ZOHO_CLIENT_SECRET:'test-secret',PUBLIC_BASE_URL:'https://workspace.example.test'};
 const workspaceId='11111111-1111-1111-1111-111111111111';
 const other='22222222-2222-2222-2222-222222222222';
@@ -81,7 +81,7 @@ test('refresh stays regional and encrypted; only definitive grant failure is rec
 });
 test('upsert stores encrypted token with explicit scope, remote account and active lease protection',async()=>{
     let call;const pool={query:async(sql,params)=>{call={sql,params};return {rowCount:1,rows:[{id:1}]}}};
-    assert.equal(await saveMailbox(pool,workspaceId,{email:'x@example.test',providerAccountId:'123'},cfg,'sensitive',v=>{assert.equal(v,'sensitive');return 'cipher'}),true);
+    assert.equal(await saveMailbox(pool,workspaceId,{email:'x@example.test',providerAccountId:'123'},cfg,'sensitive',v=>{assert.equal(v,'sensitive');return 'cipher'}),'1');
     assert.match(call.sql,/ON CONFLICT \(organization_id,provider,email\)/);
     assert.match(call.sql,/email_accounts\.organization_id=\$1/);
     assert.match(call.sql,/sync_lease_until<=clock_timestamp\(\)/);
@@ -90,7 +90,7 @@ test('upsert stores encrypted token with explicit scope, remote account and acti
 function setup(overrides={}){
     const handlers={},params=[],audit=[],calls=[];
     const session='session-value',binding=sessionBinding({rb_session:session});
-    const pool={currentWorkspace:()=>({id:workspaceId,role:'owner'}),query:async(sql,p)=>{params.push({sql,p});return {rowCount:1,rows:[{}]}}};
+    const pool={currentWorkspace:()=>({id:workspaceId,role:'owner'}),query:async(sql,p)=>{params.push({sql,p});return {rowCount:1,rows:[{id:1}]}}};
     const app={post:(path,handler)=>handlers['POST '+path]=handler,get:(path,handler)=>handlers['GET '+path]=handler};
     const auth={sign,safeEqual,parseCookies:req=>req.cookies||{},auditSecurityEvent:async event=>audit.push(event)};
     const fetchImpl=async(url,opts)=>{calls.push({url,opts});return url.endsWith('/oauth/v2/token')?json({access_token:'1000.access.token',refresh_token:'1000.refresh.token'}):json({status:{code:200},data:[mailbox]})};
@@ -98,14 +98,14 @@ function setup(overrides={}){
     function req(over={}){return {workspace:{id:workspaceId,role:'owner'},cookies:{rb_session:session},query:{},...over}}
     const state=createState(cfg,workspaceId,binding,sign);
     const callback=req({query:{state,code:'1000.code.value',location:'in'},cookies:{rb_session:session,[STATE_COOKIE]:state}});
-    return {handlers,params,audit,calls,req,callback,pool};
+    return {handlers,params,audit,calls,req,callback,pool,auth};
 }
-function response(){return {code:200,headers:{},setHeader(k,v){this.headers[k]=v},append(k,v){this.headers[k]=v},sendStatus(n){this.code=n;return this},status(n){this.code=n;return this},type(){return this},send(){return this},redirect(n,url){this.code=n;this.url=url;return this}}}
+function response(){return {code:200,headers:{},setHeader(k,v){this.headers[k]=v},append(k,v){this.headers[k]=[...(this.headers[k]||[]),v]},sendStatus(n){this.code=n;return this},status(n){this.code=n;return this},type(){return this},send(){return this},redirect(n,url){this.code=n;this.url=url;return this}}}
 test('callback is protected by role/workspace and state before token exchange, cookie cleared even on invalid state',async()=>{
     const s=setup();const handler=s.handlers['GET /oauth2callback/zoho'];
     let res=response();await handler({...s.callback,workspace:{id:workspaceId,role:'employee'}},res);assert.equal(res.code,403);
     res=response();await handler({...s.callback,workspace:{id:other,role:'owner'}},res);assert.equal(res.code,403);
-    res=response();await handler({...s.callback,query:{...s.callback.query,state:'forged'}},res);assert.equal(res.url,'/connect?zoho=state');assert.match(res.headers['Set-Cookie'],/Max-Age=0/);
+    res=response();await handler({...s.callback,query:{...s.callback.query,state:'forged'}},res);assert.equal(res.url,'/connect?zoho=state');assert.match(res.headers['Set-Cookie'].join(';'),/Max-Age=0/);
     assert.equal(s.calls.length,0);assert.equal(s.params.length,0);
 });
 test('successful callback performs encrypted scoped insert and redirects fixed success; no-reply token saves nothing',async()=>{
@@ -133,4 +133,66 @@ test('revocation uses configured regional endpoint and basic credentials in head
     }});
     assert.equal(got,true);
     assert.equal(await revokeZohoToken({...account,dc:'US'},{env}),false);
+});
+
+function rawCookie(res,name){
+    const prefix=name+'=';
+    const pair=(res.headers['Set-Cookie']||[]).find(value=>value.startsWith(prefix));
+    return pair?decodeURIComponent(pair.slice(prefix.length).split(';')[0]):null;
+}
+test('signed first-import intent authenticates only bounded account ID, workspace, DC, session, expiry',()=>{
+    const now=Date.now(),binding=sessionBinding({rb_session:'signed-session'});
+    const intent=createInitialZohoSync(cfg,workspaceId,binding,'123',sign,now);
+    assert.notEqual(intent,createInitialZohoSync(cfg,workspaceId,binding,'123',sign,now));
+    assert.equal(validInitialZohoSync(cfg,workspaceId,binding,intent,sign,safeEqual,now),'123');
+    assert.equal(validInitialZohoSync(cfg,other,binding,intent,sign,safeEqual,now),null);
+    assert.equal(validInitialZohoSync(cfg,workspaceId,'different',intent,sign,safeEqual,now),null);
+    assert.equal(validInitialZohoSync(zohoConfig({...env,ZOHO_DC:'US'}),workspaceId,binding,intent,sign,safeEqual,now),null);
+    assert.equal(validInitialZohoSync(cfg,workspaceId,binding,intent.replace(/^123\./,'124.'),sign,safeEqual,now),null);
+    assert.equal(validInitialZohoSync(cfg,workspaceId,binding,intent,sign,safeEqual,now+FIRST_SYNC_TTL_MS),null);
+    assert.equal(validInitialZohoSync(cfg,workspaceId,binding,[intent],sign,safeEqual,now),null);
+    for(const id of ['0','01','123abc','2147483648','1.2',null])assert.throws(()=>createInitialZohoSync(cfg,workspaceId,binding,id,sign,now),/Invalid first-import intent/);
+    assert.match(firstSyncCookie(intent,FIRST_SYNC_TTL_MS),/Path=\/connect; HttpOnly; Secure; SameSite=Lax; Max-Age=120/);
+});
+test('callback issues intent only after persisted verified mailbox; consume clears HttpOnly cookie and does no GET write',async()=>{
+    const s=setup(),res=response();await s.handlers['GET /oauth2callback/zoho'](s.callback,res);
+    assert.equal(res.url,'/connect?zoho=ok');
+    const intent=rawCookie(res,FIRST_SYNC_COOKIE);assert.ok(intent);
+    assert.equal(rawCookie(res,STATE_COOKIE),'');
+    const consumeRes=response();
+    const req=s.req({method:'GET',query:{zoho:'ok'},cookies:{rb_session:s.callback.cookies.rb_session,[FIRST_SYNC_COOKIE]:intent}});
+    assert.equal(consumeInitialZohoSync(req,consumeRes,s.pool,s.auth,env),'1');
+    assert.equal(rawCookie(consumeRes,FIRST_SYNC_COOKIE),'');
+    assert.match(consumeRes.headers['Set-Cookie'][0],/Max-Age=0/);
+    assert.equal(s.params.length,1);
+    assert.equal(consumeInitialZohoSync(s.req({method:'GET',query:{zoho:'ok'}}),response(),s.pool,s.auth,env),null);
+    assert.equal(s.params.length,1);
+});
+test('first import GET cannot be activated by success query, disabled feature, different session, role, scope or POST',async()=>{
+    const s=setup(),res=response();await s.handlers['GET /oauth2callback/zoho'](s.callback,res);
+    const intent=rawCookie(res,FIRST_SYNC_COOKIE);
+    const cookies={rb_session:s.callback.cookies.rb_session,[FIRST_SYNC_COOKIE]:intent};
+    assert.equal(consumeInitialZohoSync(s.req({method:'GET',query:{zoho:'ok',accountId:'9'}}),response(),s.pool,s.auth,env),null);
+    for(const [over,cfgEnv] of [
+        [{cookies}, {...env,ZOHO_MAIL_ENABLED:'false'}],
+        [{cookies:{...cookies,rb_session:'other-session'}},env],
+        [{cookies,workspace:{id:other,role:'owner'}},env],
+        [{cookies,workspace:{id:workspaceId,role:'employee'}},env],
+        [{cookies,method:'POST'},env]
+    ]){
+        const r=response();
+        assert.equal(consumeInitialZohoSync(s.req(over),r,s.pool,s.auth,cfgEnv),null);
+        assert.equal(rawCookie(r,FIRST_SYNC_COOKIE),'');
+    }
+});
+test('denial, invalid state, missing refresh token, failed storage never issue first-import intent',async()=>{
+    for(const outcome of ['denied','state','norefresh','storage']){
+        const s=setup(outcome==='norefresh'?{fetchImpl:async()=>json({access_token:'1000.access.token'})}:{});
+        if(outcome==='storage')s.pool.query=async()=>({rowCount:0,rows:[]});
+        const query={...s.callback.query};
+        if(outcome==='denied')query.error='access_denied';
+        if(outcome==='state')query.state='forged';
+        const res=response();await s.handlers['GET /oauth2callback/zoho']({...s.callback,query},res);
+        assert.notEqual(res.url,'/connect?zoho=ok');assert.equal(rawCookie(res,FIRST_SYNC_COOKIE),null);
+    }
 });

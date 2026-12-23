@@ -108,3 +108,60 @@ test('rejects arbitrary hosts and redirects, tracks bounded offsets without clai
     assert.equal(pageOffset({zoho:{Inbox:{folderId:inbox.folderId,start:11}}},inbox),11);
     assert.equal(pageOffset({zoho:{Inbox:{folderId:'old',start:11}}},inbox),1);
 });
+
+test('slow latest Inbox cannot starve the Sent latest-page attempt',async()=>{
+    const m=mock(),clock={now:0};
+    const original=m.deps.fetchImpl;
+    m.deps.now=()=>clock.now;
+    m.deps.fetchImpl=async(url,opts)=>{
+        const response=await original(url,opts);
+        if(url.pathname.endsWith('/messages/view')&&url.searchParams.get('folderId')===inbox.folderId)clock.now+=20000;
+        return response;
+    };
+    const result=await syncZohoAccount(m.pool,ws,7,m.deps);
+    const views=m.requests.filter(x=>x.url.pathname.endsWith('/messages/view'));
+    assert.deepEqual(views.map(x=>[x.url.searchParams.get('folderId'),x.url.searchParams.get('start')]),[[inbox.folderId,'1'],[sent.folderId,'1']]);
+    const imports=m.calls.filter(c=>c.sql===INSERT_SQL);
+    assert.deepEqual(imports.map(c=>c.params[4]),['outbound']);
+    assert.equal(result.pending,true);
+});
+
+test('repeated sync refreshes newest Inbox and Sent before rotating one retained history cursor',async()=>{
+    const state={zoho:{Inbox:{folderId:inbox.folderId,start:11},Sent:{folderId:sent.folderId,start:21},nextHistoryFolder:'Sent'}};
+    const m=mock({state});
+    await syncZohoAccount(m.pool,ws,7,m.deps);
+    const pages=m.requests.filter(r=>r.url.pathname.endsWith('/messages/view')).map(r=>[r.url.searchParams.get('folderId'),r.url.searchParams.get('start')]);
+    assert.deepEqual(pages,[[inbox.folderId,'1'],[sent.folderId,'1'],[sent.folderId,'21']]);
+    const saved=m.calls.find(c=>c.sql.includes('SET sync_state=$4')).params[3];
+    assert.equal(saved.zoho.Inbox.start,11);
+    assert.equal(saved.zoho.Sent.start,1);
+    assert.equal(saved.zoho.nextHistoryFolder,'Inbox');
+    const next=mock({state:saved});
+    await syncZohoAccount(next.pool,ws,7,next.deps);
+    const nextPages=next.requests.filter(r=>r.url.pathname.endsWith('/messages/view')).map(r=>[r.url.searchParams.get('folderId'),r.url.searchParams.get('start')]);
+    assert.deepEqual(nextPages,[[inbox.folderId,'1'],[sent.folderId,'1'],[inbox.folderId,'11']]);
+});
+
+test('real Inbox upstream failure still attempts Sent, history-only failure preserves both cursors and rotates',async()=>{
+    const m=mock(),original=m.deps.fetchImpl;
+    m.deps.fetchImpl=async(url,opts)=>{
+        if(url.pathname.endsWith('/messages/view')&&url.searchParams.get('folderId')===inbox.folderId)return new Response('{}',{status:500});
+        return original(url,opts);
+    };
+    await assert.rejects(syncZohoAccount(m.pool,ws,7,m.deps),{status:502});
+    assert.ok(m.requests.some(r=>r.url.searchParams.get('folderId')===sent.folderId));
+    assert.ok(m.calls.some(c=>c.sql===INSERT_SQL&&c.params[4]==='outbound'));
+    const h=mock({state:{zoho:{Inbox:{folderId:inbox.folderId,start:11},Sent:{folderId:sent.folderId,start:21},nextHistoryFolder:'Inbox'}}});
+    const originalH=h.deps.fetchImpl;
+    h.deps.fetchImpl=async(url,opts)=>{
+        if(url.pathname.endsWith('/messages/view')&&url.searchParams.get('start')==='11')return new Response('{}',{status:500});
+        return originalH(url,opts);
+    };
+    const partial=await syncZohoAccount(h.pool,ws,7,h.deps);
+    assert.equal(partial.errors,1);assert.equal(partial.pending,true);
+    const final=h.calls.find(c=>c.sql.includes('SET sync_state=$4'));
+    assert.equal(final.params[3].zoho.Inbox.start,11);
+    assert.equal(final.params[3].zoho.Sent.start,21);
+    assert.equal(final.params[3].zoho.nextHistoryFolder,'Sent');
+    assert.match(final.params[4],/cursor was retained/);
+});
